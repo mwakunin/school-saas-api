@@ -11,14 +11,14 @@ const rawSelectGradeLevel = createSelectSchema(gradeLevels);
 const rawSelectStream = createSelectSchema(streams);
 
 /**
- * The school as its own staff see it.
+ * The school as its members see it, parents included.
  *
- * Narrower than the superadmin view: `mpesaCredentials` is omitted for the
- * same reason, and `status` stays because a trial school's admin has a
- * legitimate need to know they are on a trial.
+ * Narrower than the superadmin view: neither M-Pesa secret is here, and
+ * `status` stays because a trial school's admin has a legitimate need to know
+ * they are on a trial.
  */
 export const selectSchoolSchema = toZodV4SchemaTyped(
-  rawSelectSchool.omit({ mpesaCredentials: true }),
+  rawSelectSchool.omit({ mpesaCredentials: true, mpesaCallbackToken: true }),
 );
 
 export const selectAcademicYearSchema = toZodV4SchemaTyped(rawSelectAcademicYear);

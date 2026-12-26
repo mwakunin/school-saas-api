@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, ne } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, ne } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
@@ -32,9 +32,16 @@ import type {
  * code, so each handler still distinguishes empty from missing itself.
  */
 
+/**
+ * Everything but the two secrets, which every member would otherwise be sent:
+ * parents read this route too. Whoever holds the callback token can file made-up
+ * M-Pesa payments, and the head has its address in `GET /mpesa/settings`.
+ */
+const { mpesaCredentials: _credentials, mpesaCallbackToken: _token, ...schoolForMembers } = getTableColumns(schools);
+
 export const getSchool: TenantRouteHandler<GetSchoolRoute> = async (c) => {
   // Reads exactly one row: the policy on `schools` is `id = app_current_school()`.
-  const [row] = await c.var.db.select().from(schools).limit(1);
+  const [row] = await c.var.db.select(schoolForMembers).from(schools).limit(1);
 
   if (!row) {
     return c.json(
@@ -43,9 +50,7 @@ export const getSchool: TenantRouteHandler<GetSchoolRoute> = async (c) => {
     );
   }
 
-  const { mpesaCredentials: _omit, ...safe } = row;
-
-  return c.json(safe, HttpStatusCodes.OK);
+  return c.json(row, HttpStatusCodes.OK);
 };
 
 export const listAcademicYears: TenantRouteHandler<ListAcademicYearsRoute> = async (c) => {
