@@ -1,6 +1,8 @@
 import { createTenantRouter } from "@/lib/create-app";
 import { withMembership, withTenant } from "@/middlewares/tenant";
 
+import * as importHandlers from "./student-import.handlers";
+import * as importRoutes from "./student-import.routes";
 import * as handlers from "./students.handlers";
 import * as routes from "./students.routes";
 
@@ -12,6 +14,7 @@ router.use(withMembership);
 router
   .openapi(routes.list, handlers.list)
   .openapi(routes.create, handlers.create)
+  .openapi(importRoutes.importStudents, importHandlers.importStudents)
   // Before /students/{id}, so `guardians` is never parsed as an id.
   .openapi(routes.listGuardians, handlers.listGuardians)
   .openapi(routes.createGuardian, handlers.createGuardian)

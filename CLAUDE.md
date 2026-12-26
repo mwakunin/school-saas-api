@@ -286,6 +286,8 @@ Guardians are a table, not columns on the student, because siblings share a pare
 
 `student_guardians` is the **one** table the runtime role may `DELETE` from. Rule 5 exists so history stays queryable; a guardian link is not history, it is a live claim about who may collect a child. A wrong one has to disappear from every query, including one that forgot a soft-delete filter.
 
+**A school arrives with a spreadsheet.** `POST /students/import` takes it as CSV and admits everyone on it. It shows what it would do until `dryRun` is false, then loads every row or none. It holds each child to the schemas the admission routes use, so a rule added there applies to both. Nothing is guessed: a class that does not exist is a problem rather than a new class, and `01/31/2023` is refused rather than read month-first. Two names on one phone number stay two guardians, with a warning, because merging them would show one family the other's children.
+
 ### 5.4 Curriculum
 
 ```ts

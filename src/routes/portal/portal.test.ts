@@ -127,6 +127,18 @@ describe("parent portal", () => {
       expect(claimed.children).toBe(2);
     });
 
+    it("links by a verified email, whatever capitals the office typed", async () => {
+      const ctx = await seed("alpha");
+      const { guardian } = await ctx.family(nextPhone(), ["2026/001"]);
+      const parent = await signUpWithEmail(nextEmail());
+      await db.update(guardians).set({ email: parent.email!.toUpperCase() }).where(eq(guardians.id, guardian.id));
+      const claim = async () => (await post("/portal/claim", {}, jsonHeaders("alpha", parent))).json();
+
+      expect(await claim()).toMatchObject({ linked: 0, matchedOn: [] });
+      await db.update(user).set({ emailVerified: true }).where(eq(user.id, parent.id));
+      expect(await claim()).toMatchObject({ linked: 1, matchedOn: ["email"], children: 1 });
+    });
+
     it("will not link on an UNVERIFIED identifier", async () => {
       const ctx = await seed("alpha");
       const phone = nextPhone();
@@ -403,6 +415,19 @@ describe("parent portal", () => {
         headers: tenantHeaders("alpha", parent),
       });
       expect(res.status).toBe(200);
+    });
+
+    it("finds an account whatever capitals the address is typed in", async () => {
+      const ctx = await seed("alpha");
+      const mine = await ctx.family(nextPhone(), ["2026/001"]);
+      const parent = await signUpWithEmail(nextEmail());
+
+      const linked = await post(
+        `/guardians/${mine.guardian.id}/link`,
+        { email: parent.email!.toUpperCase() },
+        jsonHeaders("alpha", ctx.office),
+      );
+      expect(linked.status).toBe(200);
     });
 
     it("links a parent whose details do not match the school's", async () => {

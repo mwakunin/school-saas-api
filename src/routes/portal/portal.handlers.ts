@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
@@ -127,7 +127,8 @@ export const claim: TenantRouteHandler<ClaimRoute> = async (c) => {
   }
 
   if (account?.email && account.emailVerified) {
-    matchers.push(eq(guardians.email, account.email));
+    // Accounts hold it in lower case; the office types it as it was given.
+    matchers.push(eq(sql`lower(${guardians.email})`, account.email.toLowerCase()));
     matchedOn.push("email");
   }
 
