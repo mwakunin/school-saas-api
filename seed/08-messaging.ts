@@ -22,7 +22,7 @@ import type { SchoolContext } from "./01-school";
  * delivers to a simulator and nowhere else.
  */
 export interface Messaging {
-  sent: number;
+  queued: number;
   previewed: number;
   estimatedCostCents: number;
   dryRun: boolean;
@@ -42,7 +42,7 @@ export async function seedMessaging(ctx: SchoolContext): Promise<Messaging> {
   });
 
   return {
-    sent: result.sent,
+    queued: result.queued,
     previewed: result.recipients,
     estimatedCostCents: result.estimatedCostCents,
     dryRun: result.dryRun,

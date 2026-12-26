@@ -97,6 +97,14 @@ export const mpesaSettingsSchema = toZodV4SchemaTyped(
     credentialsConfigured: z.boolean(),
     confirmationUrl: z.string().nullable(),
     validationUrl: z.string().nullable(),
+    /**
+     * Whether Safaricom has been told to send payments here. Asking it to is
+     * queued, so after `registerUrls` this reads `pending` until it answers.
+     */
+    urlRegistration: z.enum(["not_registered", "pending", "registered", "failed"]),
+    urlsRegisteredAt: z.coerce.date().nullable(),
+    /** What Safaricom said last, while a registration is failing. */
+    urlRegistrationError: z.string().nullable(),
   }),
 );
 

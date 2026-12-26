@@ -12,6 +12,8 @@ import { secretEquals } from "@/lib/crypto";
 import { isUniqueViolation } from "@/lib/db-errors";
 import { isAllowedCallbackIp } from "@/lib/mpesa";
 import { parseC2bConfirmation } from "@/lib/mpesa-c2b";
+import { enqueue } from "@/lib/outbox";
+import { nudgingAfterCommit } from "@/lib/outbox-nudge";
 
 import type { C2bConfirmationRoute, C2bValidationRoute } from "./webhooks.routes";
 
@@ -24,8 +26,8 @@ import type { C2bConfirmationRoute, C2bValidationRoute } from "./webhooks.routes
  * middlewares/tenant.ts, and `db-access.test.ts` lists this file for it.
  *
  * The reach is narrow by construction: one lookup by an unguessable token, and
- * one insert whose `school_id` comes from the row that lookup returned. No
- * value from the request body reaches a WHERE clause.
+ * the confirmation with its matching job, whose `school_id` comes from the row
+ * that lookup returned. No value from the request body reaches a WHERE clause.
  */
 
 /** Daraja treats anything but this as a failure, and retries. */
@@ -215,21 +217,28 @@ export const c2bConfirmation: AppRouteHandler<C2bConfirmationRoute> = async (c) 
   }
 
   try {
-    await db.insert(mpesaTransactions).values({
-      schoolId: school.id,
-      transactionId: parsed.transactionId,
-      shortcode: parsed.shortcode,
-      accountReference: parsed.accountReference,
-      msisdn: parsed.msisdn,
-      payerName: parsed.payerName,
-      amountCents: parsed.amountCents,
-      transactedAt: parsed.transactedAt,
-      rawPayload: payload,
-      status: suspicious ? "rejected" : "unmatched",
-      statusReason: suspicious
-        ? `Shortcode ${parsed.shortcode} is not this school's (${school.mpesaShortcode})`
-        : null,
-    });
+    await nudgingAfterCommit(() => db.transaction(async (tx) => {
+      const [stored] = await tx.insert(mpesaTransactions).values({
+        schoolId: school.id,
+        transactionId: parsed.transactionId,
+        shortcode: parsed.shortcode,
+        accountReference: parsed.accountReference,
+        msisdn: parsed.msisdn,
+        payerName: parsed.payerName,
+        amountCents: parsed.amountCents,
+        transactedAt: parsed.transactedAt,
+        rawPayload: payload,
+        status: suspicious ? "rejected" : "unmatched",
+        statusReason: suspicious
+          ? `Shortcode ${parsed.shortcode} is not this school's (${school.mpesaShortcode})`
+          : null,
+      }).returning({ id: mpesaTransactions.id });
+
+      // Whose money it is gets worked out after Safaricom has its answer. This
+      // endpoint still guesses nothing and allocates nothing.
+      if (!suspicious)
+        await enqueue(tx, [{ schoolId: school.id, operation: "mpesa.match", subjectId: stored.id }]);
+    }));
   }
   catch (err) {
     /*

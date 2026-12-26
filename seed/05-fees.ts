@@ -411,12 +411,11 @@ export async function seedFees(
   }
 
   /*
-   * Run the matcher, the way the scheduled sweep does.
+   * Run the matcher over whatever arrival did not settle.
    *
    * Keyset-paged, so a backlog deeper than one batch is worked all the way
    * through rather than re-examining the stuck rows at the front for ever.
    */
-  let autoAllocated = 0;
   let cursor: string | null = null;
   do {
     const pass: {
@@ -427,7 +426,6 @@ export async function seedFees(
       "/mpesa/transactions/match",
       cursor ? { after: cursor } : {},
     );
-    autoAllocated += pass.allocated;
     cursor = pass.nextCursor;
   } while (cursor);
 
@@ -489,7 +487,7 @@ export async function seedFees(
     reversedReceiptCode,
     paymentsRecorded,
     confirmationsReceived,
-    autoAllocated,
+    autoAllocated: confirmationsReceived - unmatched.length,
     stillUnmatched: unmatched.length,
     alarming: {
       admissionNumber: alarmingPupil.admissionNumber,

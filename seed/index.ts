@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import db from "@/db";
 import { schools } from "@/db/schema";
+import { outboxIdle } from "@/lib/outbox-nudge";
 
 import { LOGINS, seedSchool, SUBDOMAIN } from "./01-school";
 import { seedCurriculum } from "./02-curriculum";
@@ -131,7 +132,7 @@ export async function seedDemo(): Promise<SeedSummary> {
     graduated: leavers.graduated,
     auditEntries: audit.total,
     reversedReceiptCode: fees.reversedReceiptCode,
-    smsQueued: messaging.sent,
+    smsQueued: messaging.queued,
     siblingGuardianIds: register.siblingGroups.map(g => g.guardianId),
     alarmingBalanceCents: fees.alarming.balanceCents,
 
@@ -187,7 +188,7 @@ export async function seedDemo(): Promise<SeedSummary> {
       ``,
       messaging.dryRun
         ? `SMS: the Grade 8 reminder was PREVIEWED, not sent — ${messaging.previewed} families,`
-        : `SMS: ${messaging.sent} Grade 8 reminders sent, costing about`,
+        : `SMS: ${messaging.queued} Grade 8 reminders queued, costing about`,
       messaging.dryRun
         ? `  about KES ${(messaging.estimatedCostCents / 100).toFixed(2)}. Set AT_USERNAME/AT_API_KEY`
         + ` (AT_ENV=sandbox) to populate the ledger.`
@@ -227,6 +228,9 @@ async function main() {
 
   say("\nSeeding the demo tenant…\n");
   const summary = await seedDemo();
+  // Texts are sent after the request that asked for them. Exiting now would
+  // cut the last few off with nobody able to say whether they went.
+  await outboxIdle();
 
   say(`\n  ${summary.pupils} pupils in ${summary.streams} classes`);
   say(`  ${summary.assessments} assessments, ${summary.reportCards} released report cards`);

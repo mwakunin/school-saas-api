@@ -4,10 +4,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
-import db, { appPool } from "@/db";
-import { allocations, mpesaTransactions, payments, schools } from "@/db/schema";
+import db, { appPool, pool } from "@/db";
+import { allocations, mpesaTransactions, outbox, payments, schools } from "@/db/schema";
+import { runAsSchool } from "@/db/tenant-transaction";
+import { drainOutbox } from "@/jobs/outbox-worker";
 import { generateCallbackToken } from "@/lib/crypto";
+import { resetC2bTokenCache } from "@/lib/mpesa-c2b";
+import { allocateTransaction } from "@/lib/mpesa-matching";
 import {
+  backendPid,
   makeInvoice,
   makePayment,
   makeSchool,
@@ -16,6 +21,7 @@ import {
   resetDb,
   signInAt,
   tenantHeaders,
+  waitForBlockedBackend,
 } from "@/test/helpers";
 
 /**
@@ -149,6 +155,31 @@ describe("reconciliation", () => {
       // and certainly does not pay twice.
       expect(await second.json()).toMatchObject({ examined: 0, allocated: 0 });
       expect(await db.select().from(payments)).toHaveLength(1);
+    });
+
+    it("passes over a payment that is being matched on arrival as it runs", async () => {
+      const { school, bursar, wanjiku, confirm } = await seed("alpha");
+      await confirm();
+      await confirm({ TransID: "RKTQDM7W7T" });
+      const [arriving] = await db.select().from(mpesaTransactions);
+
+      // The matcher has the first one and has not finished; a bursar presses
+      // the button. The sweep must wait and then leave it, not credit it too
+      // and fail for the whole batch.
+      let sweep: Promise<Response> | undefined;
+      await runAsSchool(school.id, async (tx) => {
+        await tx.select().from(mpesaTransactions).where(eq(mpesaTransactions.id, arriving.id)).for("update");
+        await allocateTransaction(tx, { schoolId: school.id, transaction: arriving, studentId: wanjiku.id });
+
+        const blocker = await backendPid(tx);
+        sweep = Promise.resolve(post("/mpesa/transactions/match", {}, jsonHeaders("alpha", bursar)));
+        await waitForBlockedBackend(blocker);
+      });
+
+      const res = await sweep!;
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ examined: 1, allocated: 1 });
+      expect(await db.select().from(payments)).toHaveLength(2);
     });
 
     it("picks up payments that arrived before the child was admitted", async () => {
@@ -880,20 +911,26 @@ describe("reconciliation", () => {
         shortcode: null,
         credentialsConfigured: false,
         confirmationUrl: null,
+        urlRegistration: "not_registered",
+        urlsRegisteredAt: null,
+        urlRegistrationError: null,
       });
     });
 
     describe("registering the URLs with Safaricom", () => {
+      beforeEach(() => resetC2bTokenCache());
       afterEach(() => vi.restoreAllMocks());
 
       /** Daraja's token endpoint answers; `onRegister` decides the rest. */
-      function stubDaraja(onRegister: (confirmationUrl: string) => Response) {
+      function stubDaraja(onRegister: (sent: { ConfirmationURL: string; ShortCode: string }) => Response | Promise<Response>) {
         vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
           if (String(input).includes("/oauth/"))
             return Response.json({ access_token: "token", expires_in: "3599" });
-          return onRegister(JSON.parse(String(init?.body)).ConfirmationURL);
+          return onRegister(JSON.parse(String(init?.body)));
         });
       }
+
+      const accepted = () => Response.json({ ResponseCode: "0", ResponseDescription: "Success" });
 
       function configure(admin: TestUser, overrides: Record<string, unknown> = {}) {
         return app.request("/mpesa/settings", {
@@ -901,7 +938,7 @@ describe("reconciliation", () => {
           headers: jsonHeaders("gamma", admin),
           body: JSON.stringify({
             shortcode: "600638",
-            consumerKey: `key-${crypto.randomUUID()}`,
+            consumerKey: "k",
             consumerSecret: "s",
             registerUrls: true,
             ...overrides,
@@ -909,36 +946,57 @@ describe("reconciliation", () => {
         });
       }
 
-      it("keeps the settings it says it saved when the answer is lost", async () => {
+      async function settings(admin: TestUser) {
+        return (await app.request("/mpesa/settings", { headers: tenantHeaders("gamma", admin) })).json();
+      }
+
+      /** As time passing would: whatever is waiting to be retried is due. */
+      const makeDue = () => db.update(outbox).set({ availableAt: new Date() });
+
+      it("answers at once, and reports what Safaricom said later", async () => {
+        const school = await makeSchool({ subdomain: "gamma" });
+        const admin = await signInAt(school.id, "admin");
+        const onRegister = vi.fn(accepted);
+        stubDaraja(onRegister);
+
+        const res = await configure(admin);
+        expect(res.status).toBe(200);
+        const saved = await res.json();
+        expect(saved).toMatchObject({
+          shortcode: "600638",
+          credentialsConfigured: true,
+          urlRegistration: "pending",
+          urlsRegisteredAt: null,
+        });
+        // Safaricom is slow, and the person pressing save does not wait for it.
+        expect(onRegister).not.toHaveBeenCalled();
+
+        await drainOutbox();
+
+        expect(onRegister).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          ShortCode: "600638",
+          ConfirmationURL: saved.confirmationUrl,
+        }));
+        const after = await settings(admin);
+        expect(after).toMatchObject({ urlRegistration: "registered", urlRegistrationError: null });
+        expect(after.urlsRegisteredAt).not.toBeNull();
+      });
+
+      it("takes payments at the address from the start, and asks again when the answer is lost", async () => {
         const school = await makeSchool({ subdomain: "gamma" });
         const admin = await signInAt(school.id, "admin");
 
         // Safaricom registers the URL, and the connection drops before it says so.
         let registered = "";
-        stubDaraja((confirmationUrl) => {
-          registered = confirmationUrl;
+        stubDaraja(({ ConfirmationURL }) => {
+          registered = ConfirmationURL;
           throw new TypeError("fetch failed");
         });
+        await configure(admin);
+        expect(await drainOutbox()).toMatchObject({ retried: 1 });
 
-        const res = await configure(admin);
-        expect(res.status).toBe(502);
-        expect((await res.json()).message).toContain("Credentials saved");
-
-        /*
-         * The 502 used to roll the save back, token included, while the
-         * message said it was kept. Safaricom was then posting real payments
-         * to an address that answered 404.
-         */
-        vi.restoreAllMocks();
-        const settings = await (await app.request("/mpesa/settings", {
-          headers: tenantHeaders("gamma", admin),
-        })).json();
-        expect(settings).toMatchObject({
-          shortcode: "600638",
-          credentialsConfigured: true,
-          confirmationUrl: registered,
-        });
-
+        // It is posting real payments to that address from now on, so the
+        // address has to answer whatever we made of the reply.
         const delivered = await app.request(new URL(registered).pathname, {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -946,31 +1004,92 @@ describe("reconciliation", () => {
         });
         expect(delivered.status).toBe(200);
         expect(await db.select().from(mpesaTransactions)).toHaveLength(1);
+        expect(await settings(admin)).toMatchObject({
+          confirmationUrl: registered,
+          urlRegistration: "pending",
+          urlRegistrationError: "fetch failed",
+        });
+
+        vi.restoreAllMocks();
+        stubDaraja(accepted);
+        await makeDue();
+        await drainOutbox();
+        expect(await settings(admin)).toMatchObject({ urlRegistration: "registered" });
+      });
+
+      it("says so straight away when Safaricom refuses, and keeps the settings", async () => {
+        const school = await makeSchool({ subdomain: "gamma" });
+        const admin = await signInAt(school.id, "admin");
+        stubDaraja(() => Response.json({ errorMessage: "Invalid ShortCode" }, { status: 400 }));
+
+        await configure(admin);
+        // Not retried for eight minutes first: a wrong paybill stays wrong.
+        expect(await drainOutbox()).toMatchObject({ failed: 1, retried: 0 });
+
+        expect(await settings(admin)).toMatchObject({
+          shortcode: "600638",
+          credentialsConfigured: true,
+          urlRegistration: "failed",
+          urlRegistrationError: "Invalid ShortCode",
+        });
+      });
+
+      it("does not call the old number's registration the new number's", async () => {
+        const school = await makeSchool({ subdomain: "gamma" });
+        const admin = await signInAt(school.id, "admin");
+        stubDaraja(accepted);
+        await configure(admin);
+        await drainOutbox();
+
+        // New credentials for the same paybill change nothing Safaricom holds.
+        const rotated = await (await configure(admin, { registerUrls: false, consumerSecret: "s2" })).json();
+        expect(rotated.urlRegistration).toBe("registered");
+
+        const moved = await (await configure(admin, { registerUrls: false, shortcode: "600777" })).json();
+        expect(moved).toMatchObject({ urlRegistration: "not_registered", urlsRegisteredAt: null });
+      });
+
+      it("does not mark a number registered that was saved while Safaricom answered", async () => {
+        const school = await makeSchool({ subdomain: "gamma" });
+        const admin = await signInAt(school.id, "admin");
+        stubDaraja(async ({ ShortCode }) => {
+          expect(ShortCode).toBe("600638");
+          await configure(admin, { registerUrls: false, shortcode: "600777" });
+          return accepted();
+        });
+        await configure(admin);
+        await drainOutbox();
+
+        expect(await settings(admin)).toMatchObject({
+          shortcode: "600777",
+          urlRegistration: "not_registered",
+        });
       });
 
       it("holds no database connection while it waits for Safaricom", async () => {
         const school = await makeSchool({ subdomain: "gamma" });
         const admin = await signInAt(school.id, "admin");
 
-        let busy = -1;
+        const busy: number[] = [];
         stubDaraja(() => {
-          busy = appPool.totalCount - appPool.idleCount;
-          return Response.json({ ResponseCode: "0", ResponseDescription: "Success" });
+          for (const each of [appPool, pool])
+            busy.push(each.totalCount - each.idleCount);
+          return accepted();
         });
+        await configure(admin);
+        await drainOutbox();
 
-        const res = await configure(admin);
-        expect(res.status).toBe(200);
-        expect(await res.json()).toMatchObject({ shortcode: "600638", credentialsConfigured: true });
-        expect(busy).toBe(0);
+        expect(busy).toEqual([0, 0]);
       });
 
       it("does not call Safaricom for settings it refused", async () => {
         const school = await makeSchool({ subdomain: "gamma" });
         const admin = await signInAt(school.id, "admin");
-        const onRegister = vi.fn(() => Response.json({ ResponseCode: "0" }));
+        const onRegister = vi.fn(accepted);
         stubDaraja(onRegister);
 
         expect((await configure(admin, { shortcode: "not-a-paybill" })).status).toBe(422);
+        await drainOutbox();
         expect(onRegister).not.toHaveBeenCalled();
       });
     });

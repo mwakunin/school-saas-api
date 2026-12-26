@@ -189,6 +189,11 @@ export const schools = pgTable("schools", {
    * believed.
    */
   mpesaCallbackToken: text().unique(),
+  /**
+   * When Safaricom last accepted the callback URLs for the shortcode above.
+   * Cleared when the shortcode changes: the new one has never been registered.
+   */
+  mpesaUrlsRegisteredAt: timestamp({ withTimezone: true }),
 
   // Percentage -> performance level cut points; schools differ.
   levelThresholds: jsonb()
@@ -1423,8 +1428,17 @@ export const smsMessages = pgTable("sms_messages", {
 
   /** The provider's id, which is how an async delivery report finds this row. */
   providerMessageId: text(),
+  /**
+   * `queued`   not yet offered to the provider, or offered and known not taken
+   * `sending`  with the provider now
+   * `sent`     taken by the provider; `delivered` once it reports so
+   * `rejected` the provider answered that it would not send it
+   * `failed`   never sent, and no longer being tried
+   * `unknown`  offered, and no answer came back. It may have gone, so nothing
+   *            sends it again; a person decides.
+   */
   status: text()
-    .$type<"queued" | "sent" | "delivered" | "failed" | "rejected">()
+    .$type<"queued" | "sending" | "sent" | "delivered" | "failed" | "rejected" | "unknown">()
     .notNull()
     .default("queued"),
   statusReason: text(),
@@ -1462,10 +1476,12 @@ export const smsMessages = pgTable("sms_messages", {
   index().on(t.providerMessageId),
   oneOf("sms_messages_status_known", t.status, [
     "queued",
+    "sending",
     "sent",
     "delivered",
     "failed",
     "rejected",
+    "unknown",
   ]),
   oneOf("sms_messages_kind_known", t.kind, ["results", "fees", "announcement"]),
   check("sms_messages_cost_not_negative", sql`${t.costCents} IS NULL OR ${t.costCents} >= 0`),
@@ -1593,6 +1609,47 @@ export const idempotentRequests = pgTable("idempotent_requests", {
   unique("idempotent_requests_school_user_key").on(t.schoolId, t.userId, t.key),
 ]);
 
+/**
+ * Work to do outside the request: a call to another service, or a job that
+ * must not hold an answer up.
+ *
+ * Written in the same transaction as the change that needs it, so the two
+ * stand or fall together, and done by `jobs/outbox-worker.ts` once that
+ * transaction has committed. It names an operation and a subject id and
+ * nothing else: no phone number, no name, no payload. The worker reads those
+ * again when it runs, so work that is no longer wanted is skipped.
+ *
+ * `subjectId` has no foreign key, because it points at a different table per
+ * operation. The runtime role may add to this table and read it, never change
+ * it: a handler that could mark a job done could also suppress one.
+ */
+export const outbox = pgTable("outbox", {
+  id: uuid().primaryKey().defaultRandom(),
+  schoolId: uuid().notNull().references(() => schools.id),
+  operation: text().$type<"sms.send" | "mpesa.register_urls" | "mpesa.match">().notNull(),
+  subjectId: uuid().notNull(),
+  status: text().$type<"pending" | "done" | "skipped" | "failed">().default("pending").notNull(),
+  attempts: integer().default(0).notNull(),
+  /** Not before this instant: the wait before a retry, and a claimed job's lease. */
+  availableAt: timestamp({ withTimezone: true }).defaultNow().notNull(),
+  /**
+   * New on every claim. Only the attempt holding the current one may record an
+   * outcome, so an attempt that outlived its lease cannot finish a job that a
+   * later attempt now holds.
+   */
+  claimToken: uuid(),
+  /** The last failure, for an operator. Never a payload. */
+  lastError: text(),
+  createdAt: createdAt(),
+  completedAt: timestamp({ withTimezone: true }),
+}, t => [
+  index("outbox_pending_index").on(t.availableAt).where(sql`${t.status} = 'pending'`),
+  index().on(t.schoolId, t.operation, t.subjectId),
+  oneOf("outbox_operation_known", t.operation, ["sms.send", "mpesa.register_urls", "mpesa.match"]),
+  oneOf("outbox_status_known", t.status, ["pending", "done", "skipped", "failed"]),
+  check("outbox_attempts_nonnegative", sql`${t.attempts} >= 0`),
+]);
+
 export const TENANT_TABLES = [
   "memberships",
   "academic_years",
@@ -1621,6 +1678,7 @@ export const TENANT_TABLES = [
   "sms_messages",
   "audit_log",
   "idempotent_requests",
+  "outbox",
 ] as const;
 
 // ---------------------------------------------------------------------------

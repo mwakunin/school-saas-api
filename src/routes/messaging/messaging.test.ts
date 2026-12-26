@@ -4,16 +4,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
-import db, { appPool } from "@/db";
+import db, { appPool, pool } from "@/db";
 import {
   enrollments,
   guardians,
+  outbox,
   reportCards,
   smsMessages,
   studentGuardians,
 } from "@/db/schema";
+import { drainOutbox, MAX_ATTEMPTS } from "@/jobs/outbox-worker";
 import * as smsModule from "@/lib/sms";
-import { sentSms } from "@/lib/sms";
+import { sentSms, SmsError } from "@/lib/sms";
 import {
   makeInvoice,
   makeSchool,
@@ -84,6 +86,23 @@ async function seed(subdomain: string) {
   return { school, blue, admin, bursar, term, pupils, subdomain };
 }
 
+type Seeded = Awaited<ReturnType<typeof seed>>;
+
+/** Sends fee reminders for real, and waits for them to have gone. */
+async function sendReminders(ctx: Seeded, body: Record<string, unknown> = {}) {
+  const res = await post("/sms/fee-reminders", { dryRun: false, ...body }, jsonHeaders(ctx.subdomain, ctx.bursar));
+  await drainOutbox();
+  return res.json();
+}
+
+/** One batch as the bursar's screen reads it. */
+async function batch(ctx: Seeded, batchId: string, status?: string) {
+  const res = await app.request(`/sms?batchId=${batchId}${status ? `&status=${status}` : ""}`, {
+    headers: tenantHeaders(ctx.subdomain, ctx.bursar),
+  });
+  return res.json();
+}
+
 describe("messaging", () => {
   beforeEach(async () => {
     await resetDb();
@@ -107,7 +126,8 @@ describe("messaging", () => {
        */
       expect(preview.dryRun).toBe(true);
       expect(preview.batchId).toBeNull();
-      expect(preview.sent).toBe(0);
+      expect(preview.queued).toBe(0);
+      await drainOutbox();
       expect(sentSms).toHaveLength(0);
 
       expect(preview.recipients).toBe(2);
@@ -141,7 +161,7 @@ describe("messaging", () => {
   });
 
   describe("sending", () => {
-    it("writes a row per message with the provider's own cost", async () => {
+    it("answers once the messages are queued, and sends them after", async () => {
       const ctx = await seed("alpha");
 
       const result = await (await post("/sms/fee-reminders", {
@@ -149,7 +169,25 @@ describe("messaging", () => {
         dryRun: false,
       }, jsonHeaders("alpha", ctx.bursar))).json();
 
-      expect(result.sent).toBe(2);
+      // Four hundred of these take minutes, which no browser waits for.
+      expect(result).toMatchObject({ recipients: 2, queued: 2 });
+      expect(sentSms).toHaveLength(0);
+      expect(await batch(ctx, result.batchId)).toMatchObject({ byStatus: { queued: 2 } });
+
+      await drainOutbox();
+
+      expect(sentSms).toHaveLength(2);
+      expect(await batch(ctx, result.batchId)).toMatchObject({
+        total: 2,
+        byStatus: { sent: 2 },
+        totalCostCents: 160,
+      });
+    });
+
+    it("writes a row per message with the provider's own cost", async () => {
+      const ctx = await seed("alpha");
+
+      const result = await sendReminders(ctx, { minBalanceCents: 0 });
       expect(sentSms).toHaveLength(2);
 
       const rows = await db.select().from(smsMessages);
@@ -166,9 +204,7 @@ describe("messaging", () => {
       const ctx = await seed("alpha");
       await makeInvoice(ctx.school, ctx.pupils[0].student, { totalCents: 1_500_000 });
 
-      await post("/sms/fee-reminders", {
-        dryRun: false,
-      }, jsonHeaders("alpha", ctx.bursar));
+      await sendReminders(ctx);
 
       /*
        * The cheapest thing we can do about the unmatched queue.
@@ -198,10 +234,7 @@ describe("messaging", () => {
         isPrimary: false,
       });
 
-      await post("/sms/fee-reminders", {
-        minBalanceCents: 0,
-        dryRun: false,
-      }, jsonHeaders("alpha", ctx.bursar));
+      await sendReminders(ctx, { minBalanceCents: 0 });
 
       // Two children, two messages — not three. Sending the same reminder to
       // both parents of one child is the complaint the guardians table exists
@@ -214,13 +247,12 @@ describe("messaging", () => {
       const ctx = await seed("alpha");
       await makeInvoice(ctx.school, ctx.pupils[0].student, { totalCents: 1_500_000 });
 
-      const result = await (await post("/sms/fee-reminders", {
-        dryRun: false,
-      }, jsonHeaders("alpha", ctx.bursar))).json();
+      const result = await sendReminders(ctx);
 
       // Chasing a family who owes nothing costs money and trust. Only the one
       // with an invoice gets a text.
-      expect(result.sent).toBe(1);
+      expect(result.queued).toBe(1);
+      expect(sentSms).toHaveLength(1);
       expect(result.skipped).toContainEqual({
         admissionNumber: "2026/002",
         reason: "no_balance",
@@ -228,60 +260,166 @@ describe("messaging", () => {
     });
   });
 
-  describe("a send that is cut short, or repeated", () => {
-    let release = () => {};
-    afterEach(() => {
-      // Even when the test failed: a send left waiting would hold up the next one.
-      release();
-      vi.restoreAllMocks();
-    });
+  describe("a send that goes wrong, or is repeated", () => {
+    afterEach(() => vi.restoreAllMocks());
 
     const reminder = { minBalanceCents: 0, dryRun: false };
 
-    it("has every message on record before the first one leaves", async () => {
+    /** As time passing would: whatever is waiting to be retried is due. */
+    const makeDue = () => db.update(outbox).set({ availableAt: new Date() });
+
+    /** The first message meets `failure`; every other one goes. */
+    function firstMeets(failure: () => never) {
+      const really = smsModule.sendSms;
+      return vi.spyOn(smsModule, "sendSms")
+        .mockImplementationOnce(failure)
+        .mockImplementation(really);
+    }
+
+    it("is on record as being sent before it leaves, with no connection held", async () => {
       const ctx = await seed("alpha");
-      const seenAtEachSend: Array<{ recorded: number; busy: number }> = [];
+      const atEachSend: Array<{ statuses: string[]; busy: number[] }> = [];
 
       // Read from another connection, which is what survives if this process
       // dies: it sees only what was committed.
       vi.spyOn(smsModule, "sendSms").mockImplementation(async ({ to }) => {
+        const busy = [appPool, pool].map(each => each.totalCount - each.idleCount);
         const rows = await db.select().from(smsMessages);
-        seenAtEachSend.push({
-          recorded: rows.length,
-          busy: appPool.totalCount - appPool.idleCount,
-        });
+        atEachSend.push({ statuses: rows.map(r => r.status).sort(), busy });
         return { to, providerMessageId: "id", accepted: true, costCents: 80, reason: null };
       });
 
-      await post("/sms/fee-reminders", reminder, jsonHeaders("alpha", ctx.bursar));
+      await sendReminders(ctx, reminder);
 
       /*
-       * The rows used to be written in the request's own transaction, so none
-       * was visible until every family had been texted. A crash, or a deploy,
-       * halfway through took the record of who had been reached with it.
-       *
-       * And no connection is held while the provider is waited on: a pool of
-       * ten would otherwise be ten sends away from stopping the API.
+       * `sending` is what tells the next attempt that a text may already have
+       * gone. And a pool of ten connections would otherwise be ten sends away
+       * from stopping the API.
        */
-      expect(seenAtEachSend).toEqual([
-        { recorded: 2, busy: 0 },
-        { recorded: 2, busy: 0 },
+      expect(atEachSend).toEqual([
+        { statuses: ["queued", "sending"], busy: [0, 0] },
+        { statuses: ["sending", "sent"], busy: [0, 0] },
       ]);
     });
 
-    it("keeps each family's outcome as it happens", async () => {
+    it("tries again when the text cannot have gone, and still reaches everyone else", async () => {
       const ctx = await seed("alpha");
-      const statuses: string[][] = [];
-
-      vi.spyOn(smsModule, "sendSms").mockImplementation(async ({ to }) => {
-        const rows = await db.select().from(smsMessages);
-        statuses.push(rows.map(r => r.status).sort());
-        return { to, providerMessageId: "id", accepted: true, costCents: 80, reason: null };
+      firstMeets(() => {
+        throw new SmsError("Could not reach Africa's Talking", "not_sent");
       });
 
+      const { batchId } = await sendReminders(ctx, reminder);
+      expect(sentSms).toHaveLength(1);
+      const waiting = await batch(ctx, batchId, "queued");
+      expect(waiting.byStatus).toEqual({ queued: 1 });
+      expect(waiting.messages[0].statusReason).toBe("Could not reach Africa's Talking");
+
+      await makeDue();
+      await drainOutbox();
+
+      const after = await batch(ctx, batchId);
+      expect(after.byStatus).toEqual({ sent: 2 });
+      // What went wrong before it went right is no longer worth reporting.
+      expect(after.messages.map((m: { statusReason: unknown }) => m.statusReason)).toEqual([null, null]);
+      expect(new Set(sentSms.map(m => m.to)).size).toBe(2);
+    });
+
+    it("never sends again what may already have gone", async () => {
+      const ctx = await seed("alpha");
+      const spy = firstMeets(() => {
+        throw new SmsError("No answer from Africa's Talking. The text may have been sent.", "unknown");
+      });
+
+      const { batchId } = await sendReminders(ctx, reminder);
+      await makeDue();
+      await drainOutbox();
+
+      /*
+       * A timeout is not a failure. The family may be reading the text now,
+       * and a second one is the mistake nobody can take back, so the row says
+       * what is true and a person decides.
+       */
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect((await batch(ctx, batchId)).byStatus).toEqual({ sent: 1, unknown: 1 });
+    });
+
+    it("treats an error it does not recognise as one that may have gone", async () => {
+      const ctx = await seed("alpha");
+      firstMeets(() => {
+        throw new Error("something nobody planned for");
+      });
+
+      const { batchId } = await sendReminders(ctx, reminder);
+
+      expect((await batch(ctx, batchId)).byStatus).toEqual({ sent: 1, unknown: 1 });
+    });
+
+    it("does not send again after a stop between sending and recording it", async () => {
+      const ctx = await seed("alpha");
+      const spy = vi.spyOn(smsModule, "sendSms");
       await post("/sms/fee-reminders", reminder, jsonHeaders("alpha", ctx.bursar));
 
-      expect(statuses).toEqual([["queued", "queued"], ["queued", "sent"]]);
+      // As a crash leaves it: offered, claimed once, its lease run out.
+      const [interrupted] = await db.select().from(smsMessages).limit(1);
+      await db.update(smsMessages).set({ status: "sending" }).where(eq(smsMessages.id, interrupted.id));
+      await db.update(outbox).set({ attempts: 1 }).where(eq(outbox.subjectId, interrupted.id));
+      await drainOutbox();
+
+      expect(spy).toHaveBeenCalledTimes(1);
+      const [after] = await db.select().from(smsMessages).where(eq(smsMessages.id, interrupted.id));
+      expect(after).toMatchObject({
+        status: "unknown",
+        statusReason: "Sending was interrupted. The text may have been sent.",
+      });
+    });
+
+    it("settles a message whose last attempt was cut short", async () => {
+      const ctx = await seed("alpha");
+      await post("/sms/fee-reminders", reminder, jsonHeaders("alpha", ctx.bursar));
+      const [first, second] = await db.select().from(smsMessages);
+      // One stopped while the provider had it; one before it was offered.
+      await db.update(smsMessages).set({ status: "sending" }).where(eq(smsMessages.id, first.id));
+      await db.update(outbox).set({ attempts: MAX_ATTEMPTS });
+
+      await drainOutbox();
+
+      expect(sentSms).toHaveLength(0);
+      const rows = await db.select().from(smsMessages);
+      expect(rows.find(r => r.id === first.id)?.status).toBe("unknown");
+      expect(rows.find(r => r.id === second.id)?.status).toBe("failed");
+    });
+
+    it("says so once it stops trying", async () => {
+      const ctx = await seed("alpha");
+      const down = vi.spyOn(smsModule, "sendSms").mockImplementation(async () => {
+        throw new SmsError("Could not reach Africa's Talking", "not_sent");
+      });
+
+      const { batchId } = await sendReminders(ctx, reminder);
+      for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt += 1) {
+        await makeDue();
+        await drainOutbox();
+      }
+
+      expect(down).toHaveBeenCalledTimes(2 * MAX_ATTEMPTS);
+      const after = await batch(ctx, batchId);
+      expect(after.byStatus).toEqual({ failed: 2 });
+      expect(after.messages[0].costCents).toBeNull();
+    });
+
+    it("does not keep trying what the provider will never accept", async () => {
+      const ctx = await seed("alpha");
+      const spy = vi.spyOn(smsModule, "sendSms").mockImplementation(async () => {
+        throw new SmsError("Africa's Talking returned 401", "refused");
+      });
+
+      const { batchId } = await sendReminders(ctx, reminder);
+
+      // The bursar learns that nothing went now, rather than in eight minutes.
+      expect(spy).toHaveBeenCalledTimes(2);
+      const after = await batch(ctx, batchId);
+      expect(after.byStatus).toEqual({ failed: 2 });
+      expect(after.messages[0].statusReason).toBe("Africa's Talking returned 401");
     });
 
     it("texts nobody twice when the same send is repeated", async () => {
@@ -289,43 +427,18 @@ describe("messaging", () => {
       const headers = jsonHeaders("alpha", ctx.bursar);
 
       const first = await (await post("/sms/fee-reminders", reminder, headers)).json();
-      const again = await (await post("/sms/fee-reminders", reminder, headers)).json();
+      const before = await (await post("/sms/fee-reminders", reminder, headers)).json();
+      await drainOutbox();
+      const after = await (await post("/sms/fee-reminders", reminder, headers)).json();
+      await drainOutbox();
 
-      expect(first).toMatchObject({ sent: 2, pending: 0 });
-      expect(again).toEqual(first);
+      // The bursar's browser gave up and tried again, before and after they
+      // went. Each time it is told about the one batch.
+      expect(first).toMatchObject({ queued: 2 });
+      expect(before).toEqual(first);
+      expect(after).toEqual(first);
       expect(sentSms).toHaveLength(2);
       expect(await db.select().from(smsMessages)).toHaveLength(2);
-    });
-
-    it("answers a repeat that arrives while the first is still sending", async () => {
-      const ctx = await seed("alpha");
-      const headers = jsonHeaders("alpha", ctx.bursar);
-
-      const held = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      let started = () => {};
-      const sending = new Promise<void>((resolve) => {
-        started = resolve;
-      });
-      const spy = vi.spyOn(smsModule, "sendSms").mockImplementation(async ({ to }) => {
-        started();
-        await held;
-        return { to, providerMessageId: "id", accepted: true, costCents: 80, reason: null };
-      });
-
-      const first = Promise.resolve(post("/sms/fee-reminders", reminder, headers));
-      await sending;
-      const repeat = await (await post("/sms/fee-reminders", reminder, headers)).json();
-
-      // The bursar's browser gave up and tried again. It is told the batch is
-      // on its way, not sent off to text everybody a second time.
-      expect(repeat).toMatchObject({ recipients: 2, sent: 0, failed: 0, pending: 2 });
-
-      release();
-      const done = await (await first).json();
-      expect(done).toMatchObject({ batchId: repeat.batchId, sent: 2, pending: 0 });
-      expect(spy).toHaveBeenCalledTimes(2);
     });
 
     it("will not send without a key, but will preview without one", async () => {
@@ -334,6 +447,7 @@ describe("messaging", () => {
 
       const refused = await post("/sms/fee-reminders", reminder, headers);
       expect(refused.status).toBe(422);
+      await drainOutbox();
       expect(sentSms).toHaveLength(0);
 
       const preview = await post("/sms/fee-reminders", { minBalanceCents: 0 }, headers);
@@ -347,7 +461,7 @@ describe("messaging", () => {
       await post("/sms/fee-reminders", { minBalanceCents: 0 }, headers);
       const result = await (await post("/sms/fee-reminders", reminder, headers)).json();
 
-      expect(result.sent).toBe(2);
+      expect(result.queued).toBe(2);
     });
   });
 
@@ -385,9 +499,11 @@ describe("messaging", () => {
         dryRun: false,
       }, jsonHeaders("alpha", ctx.admin))).json();
 
+      await drainOutbox();
+
       // The other child has no released card and is skipped with a reason, so
       // the two halves of the gate are visible in one answer.
-      expect(result.sent).toBe(1);
+      expect(result.queued).toBe(1);
       expect(sentSms[0].body).toContain("Wanjiku");
       expect(result.skipped).toEqual([
         { admissionNumber: "2026/002", reason: "no_report_card" },
@@ -405,47 +521,10 @@ describe("messaging", () => {
     });
   });
 
-  describe("when the provider fails", () => {
-    it("records the failure and carries on to the next family", async () => {
-      const ctx = await seed("alpha");
-
-      /*
-       * One bad number must not abandon the rest of the batch.
-       *
-       * Letting the send throw would leave the remaining families unmessaged
-       * with no record of who was reached — and a bursar with no way to tell
-       * which half to retry. The row is written before the provider is called
-       * precisely so the failure survives as evidence.
-       */
-      const spy = vi.spyOn(smsModule, "sendSms").mockImplementationOnce(() => {
-        throw new Error("Africa's Talking is unreachable");
-      });
-
-      const result = await (await post("/sms/fee-reminders", {
-        minBalanceCents: 0,
-        dryRun: false,
-      }, jsonHeaders("alpha", ctx.bursar))).json();
-
-      expect(result.failed).toBe(1);
-      expect(result.sent).toBe(1);
-
-      const rows = await db.select().from(smsMessages);
-      expect(rows).toHaveLength(2);
-      const failure = rows.find(r => r.status === "failed");
-      expect(failure?.statusReason).toContain("unreachable");
-      expect(failure?.costCents).toBeNull();
-
-      spy.mockRestore();
-    });
-  });
-
   describe("what it cost", () => {
     it("totals the spend for a selection", async () => {
       const ctx = await seed("alpha");
-      await post("/sms/fee-reminders", {
-        minBalanceCents: 0,
-        dryRun: false,
-      }, jsonHeaders("alpha", ctx.bursar));
+      await sendReminders(ctx, { minBalanceCents: 0 });
 
       const listed = await (await app.request("/sms", {
         headers: tenantHeaders("alpha", ctx.bursar),
@@ -475,10 +554,7 @@ describe("messaging", () => {
       const alpha = await seed("alpha");
       const beta = await seed("beta");
 
-      await post("/sms/fee-reminders", {
-        minBalanceCents: 0,
-        dryRun: false,
-      }, jsonHeaders("beta", beta.bursar));
+      await sendReminders(beta, { minBalanceCents: 0 });
 
       const listed = await (await app.request("/sms", {
         headers: tenantHeaders("alpha", alpha.bursar),

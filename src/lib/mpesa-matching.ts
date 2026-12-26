@@ -6,6 +6,7 @@ import { Buffer } from "node:buffer";
 import type { AppDb } from "@/db";
 
 import { mpesaTransactions, payments, students } from "@/db/schema";
+import { runAsSchool } from "@/db/tenant-transaction";
 import { mintVerificationCode } from "@/lib/verification";
 
 /**
@@ -168,17 +169,47 @@ export async function allocateTransaction(
 }
 
 /**
- * Tries to match everything still sitting unmatched.
+ * Matches one confirmation, just after it arrived.
  *
- * Safe to run repeatedly and safe to run concurrently with itself: it only
- * ever moves a row from `unmatched` to `allocated`, and the partial unique
- * index on `payments.mpesa_transaction_id` means a second runner that raced
- * the first fails its insert rather than paying twice.
+ * Queued by the webhook in the transaction that stores the confirmation, so a
+ * parent who typed the right number sees the balance move without anyone
+ * running a sweep. The rule is the same strict one: a reference that names
+ * nobody, or two children, stays in the queue for a person.
  *
- * Worth re-running after the register changes — a child admitted late, or an
- * admission number corrected, turns yesterday's unmatched payments into
- * today's matches without anyone re-keying them.
+ * Once per confirmation, never again. One whose payment was later reversed is
+ * back in the queue because a person said the match was wrong, and matching it
+ * by its reference would only repeat the mistake.
  */
+export async function matchOnArrival(job: {
+  schoolId: string;
+  subjectId: string;
+}): Promise<"done" | "skipped"> {
+  return runAsSchool(job.schoolId, async (tx) => {
+    const [transaction] = await tx
+      .select()
+      .from(mpesaTransactions)
+      .where(and(
+        eq(mpesaTransactions.id, job.subjectId),
+        eq(mpesaTransactions.status, "unmatched"),
+      ))
+      .for("update");
+
+    // Someone got to it first: a sweep, or a bursar.
+    if (!transaction)
+      return "skipped";
+
+    const outcome = await matchReference(tx, transaction.accountReference);
+    if (outcome.kind === "matched") {
+      await allocateTransaction(tx, {
+        schoolId: job.schoolId,
+        transaction,
+        studentId: outcome.studentId,
+      });
+    }
+    return "done";
+  });
+}
+
 /**
  * How many confirmations one pass will look at.
  *
@@ -226,6 +257,11 @@ export function decodeCursor(value: string): MatchCursor | null {
 /**
  * Sweeps unmatched confirmations, resuming where the last pass stopped.
  *
+ * Each confirmation is matched as it arrives, so this is for when the register
+ * has changed since: a child admitted late, or an admission number corrected,
+ * turns yesterday's unmatched payments into today's matches without anyone
+ * re-keying them.
+ *
  * The cursor is the whole point. A bounded sweep that always started from the
  * oldest row could not make progress: the rows at the front of the queue are
  * there precisely BECAUSE nothing could match them, so every pass re-examined
@@ -238,10 +274,11 @@ export function decodeCursor(value: string): MatchCursor | null {
  * receipt has been waiting longest — and paged by that same pair, so each call
  * examines rows the last one did not.
  *
- * Safe to run repeatedly and concurrently with itself: it only ever moves a
- * row from `unmatched` to `allocated`, and the partial unique index on
- * `payments.mpesa_transaction_id` means a second runner that raced the first
- * fails its insert rather than paying twice.
+ * Safe to run repeatedly, and at the same time as itself or as
+ * `matchOnArrival`: each row is locked before it is looked at, so a second
+ * runner waits, finds it allocated and passes over it. The partial unique
+ * index on `payments.mpesa_transaction_id` still stands behind that, and is
+ * what stops one receipt being paid twice whatever the code does.
  */
 export async function matchUnallocated(
   db: AppDb,
@@ -270,7 +307,8 @@ export async function matchUnallocated(
     .from(mpesaTransactions)
     .where(and(eq(mpesaTransactions.status, "unmatched"), beyondCursor))
     .orderBy(asc(mpesaTransactions.transactedAt), asc(mpesaTransactions.id))
-    .limit(batchSize);
+    .limit(batchSize)
+    .for("update");
 
   const results: AllocationResult[] = [];
 

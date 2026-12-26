@@ -4,7 +4,7 @@ import { and, asc, count, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 
 import type { AppDb } from "@/db";
-import type { AfterCommit, TenantBindings, TenantRouteHandler } from "@/lib/types";
+import type { TenantBindings, TenantRouteHandler } from "@/lib/types";
 
 import {
   enrollments,
@@ -18,7 +18,8 @@ import {
 } from "@/db/schema";
 import { recordAudit } from "@/lib/audit";
 import { balancesFor } from "@/lib/balances";
-import { segmentsFor, sendSms } from "@/lib/sms";
+import { enqueue } from "@/lib/outbox";
+import { segmentsFor } from "@/lib/sms";
 
 import type {
   FeeRemindersRoute,
@@ -145,12 +146,11 @@ function fill(template: string, values: { name: string; school: string; amount?:
 }
 
 /**
- * Writes a row per message, before anything is sent.
+ * Writes a row per message, and queues the sending of each.
  *
- * These commit with the request, and only then does `sendQueued` start. A text
- * cannot be taken back, so there must be a record of it that nothing can take
- * back either: written and sent in one transaction, a crash halfway through a
- * batch lost every row and left no trace of the families already texted.
+ * Both commit with the request, and only then does anything leave
+ * (lib/sms-delivery.ts). A text cannot be taken back, so there must be a
+ * record of it that nothing can take back either.
  */
 async function queue(
   db: AppDb,
@@ -162,103 +162,29 @@ async function queue(
     messages: Array<{ recipient: Recipient; body: string }>;
   },
 ) {
-  // Ids chosen here, so each row is matched to its message by name and not by
-  // the order a RETURNING clause happens to come back in.
-  const queued = input.messages.map(message => ({
-    id: crypto.randomUUID(),
-    to: message.recipient.phone,
-    body: message.body,
-    recipient: message.recipient,
-  }));
+  if (input.messages.length === 0)
+    return;
 
-  if (queued.length > 0) {
-    await db.insert(smsMessages).values(queued.map(message => ({
-      id: message.id,
+  const rows = await db
+    .insert(smsMessages)
+    .values(input.messages.map(({ recipient, body }) => ({
       schoolId: input.schoolId,
-      guardianId: message.recipient.guardianId,
-      studentId: message.recipient.studentId,
-      toPhone: message.to,
-      body: message.body,
+      guardianId: recipient.guardianId,
+      studentId: recipient.studentId,
+      toPhone: recipient.phone,
+      body,
       batchId: input.batchId,
       kind: input.kind,
-      segments: segmentsFor(message.body),
+      segments: segmentsFor(body),
       requestedBy: input.actorId,
-    })));
-  }
+    })))
+    .returning({ id: smsMessages.id });
 
-  return queued;
-}
-
-/**
- * Sends what `queue` wrote, and records each outcome as it happens.
- *
- * Runs after the request has committed, one short transaction per message, so
- * no connection is held while the provider is waited on.
- *
- * A row still `queued` afterwards means the process stopped, or the outcome
- * could not be written. Nothing resends it: the text may well have gone, and
- * texting a family twice is the mistake this is built to avoid. It stays
- * visible in `GET /sms?status=queued` for a person to decide.
- */
-async function sendQueued(
-  c: Pick<Context<TenantBindings>, "var">,
-  inTenant: Parameters<AfterCommit>[0],
-  queued: Array<{ id: string; to: string; body: string }>,
-) {
-  let sent = 0;
-  let failed = 0;
-  let costCents = 0;
-
-  for (const message of queued) {
-    let outcome;
-    try {
-      const result = await sendSms({ to: message.to, body: message.body });
-      outcome = {
-        status: result.accepted ? "sent" as const : "rejected" as const,
-        statusReason: result.reason,
-        providerMessageId: result.providerMessageId,
-        // The provider's figure, not our estimate. `segments` is what we
-        // warned the bursar; this is what they will actually be billed.
-        costCents: result.costCents,
-        sentAt: result.accepted ? new Date() : null,
-      };
-    }
-    catch (err) {
-      /*
-       * A provider outage fails this message, not the batch.
-       *
-       * Letting it throw would abandon the remaining families, and the bursar
-       * would have no way to tell which half to retry.
-       */
-      outcome = {
-        status: "failed" as const,
-        statusReason: err instanceof Error ? err.message : "Send failed",
-      };
-    }
-
-    try {
-      await inTenant(tx => tx
-        .update(smsMessages)
-        .set(outcome)
-        .where(eq(smsMessages.id, message.id)));
-    }
-    catch (err) {
-      // Not `failed`: the text may have gone. The row stays `queued`, which
-      // says the outcome is unknown, and the families after it still get theirs.
-      c.var.logger.error({ err, smsMessageId: message.id }, "Could not record an SMS outcome");
-      continue;
-    }
-
-    if (outcome.status === "sent") {
-      sent += 1;
-      costCents += outcome.costCents ?? 0;
-    }
-    else {
-      failed += 1;
-    }
-  }
-
-  return { sent, failed, costCents };
+  await enqueue(db, rows.map(row => ({
+    schoolId: input.schoolId,
+    operation: "sms.send" as const,
+    subjectId: row.id,
+  })));
 }
 
 export const resultsNotice: TenantRouteHandler<ResultsNoticeRoute> = async (c) => {
@@ -391,7 +317,13 @@ export const feeReminders: TenantRouteHandler<FeeRemindersRoute> = async (c) => 
   );
 };
 
-/** Shared tail: preview, or queue, log and send. */
+/**
+ * Shared tail: preview, or queue and log.
+ *
+ * Answers as soon as the messages are queued. Four hundred of them take
+ * minutes, which is longer than a browser waits, so what became of each one
+ * and what it cost is read afterwards from `GET /sms?batchId=`.
+ */
 async function respond(
   c: Context<TenantBindings>,
   input: {
@@ -414,9 +346,7 @@ async function respond(
     // A working figure only: Africa's Talking bills per unit and the real
     // price comes back per message. 80 cents is the common Kenyan rate.
     estimatedCostCents: estimatedSegments * 80,
-    sent: 0,
-    failed: 0,
-    pending: 0,
+    queued: 0,
     sample: input.messages.slice(0, 3).map(m => ({ to: m.recipient.phone, body: m.body })),
     skipped: input.skipped,
   };
@@ -426,7 +356,8 @@ async function respond(
 
   const batchId = crypto.randomUUID();
   const actorId = c.var.user!.id;
-  const queued = await queue(c.var.db, {
+  const queued = input.messages.length;
+  await queue(c.var.db, {
     schoolId: c.var.school.id,
     actorId,
     kind: input.kind,
@@ -442,27 +373,11 @@ async function respond(
     action: "sms.queued",
     entityType: "sms_batch",
     entityId: batchId,
-    summary: `Queued ${queued.length} ${input.kind} messages`,
+    summary: `Queued ${queued} ${input.kind} messages`,
     detail: { kind: input.kind, skipped: input.skipped.length },
   });
 
-  c.var.afterCommit(async (inTenant) => {
-    const outcome = await sendQueued(c, inTenant, queued);
-
-    return c.json({
-      ...preview,
-      batchId,
-      // After sending, the provider's total — not the estimate.
-      estimatedCostCents: outcome.costCents,
-      sent: outcome.sent,
-      failed: outcome.failed,
-      pending: queued.length - outcome.sent - outcome.failed,
-    }, HttpStatusCodes.OK);
-  });
-
-  // The caller waits for the answer above. This one is what a repeat of the
-  // request is told while the first is still sending.
-  return { ...preview, batchId, pending: queued.length };
+  return { ...preview, batchId, queued };
 }
 
 export const listSms: TenantRouteHandler<ListSmsRoute> = async (c) => {
@@ -481,15 +396,17 @@ export const listSms: TenantRouteHandler<ListSmsRoute> = async (c) => {
 
   const where = filters.length > 0 ? and(...filters) : undefined;
 
-  const [totals] = await db
+  const totals = await db
     .select({
-      total: count(),
+      status: smsMessages.status,
+      messages: count(),
       // Coalesced, so an unbilled selection reports 0 rather than null — "we
       // have spent nothing" and "we cannot tell" must not look the same.
-      totalCostCents: sql<number>`coalesce(sum(${smsMessages.costCents}), 0)::int`,
+      costCents: sql<number>`coalesce(sum(${smsMessages.costCents}), 0)::int`,
     })
     .from(smsMessages)
-    .where(where);
+    .where(where)
+    .groupBy(smsMessages.status);
 
   const rows = await db
     .select()
@@ -499,8 +416,10 @@ export const listSms: TenantRouteHandler<ListSmsRoute> = async (c) => {
     .limit(query.limit)
     .offset(query.offset);
 
-  return c.json(
-    { messages: rows, total: totals.total, totalCostCents: totals.totalCostCents },
-    HttpStatusCodes.OK,
-  );
+  return c.json({
+    messages: rows,
+    total: totals.reduce((sum, t) => sum + t.messages, 0),
+    totalCostCents: totals.reduce((sum, t) => sum + t.costCents, 0),
+    byStatus: Object.fromEntries(totals.map(t => [t.status, t.messages])),
+  }, HttpStatusCodes.OK);
 };

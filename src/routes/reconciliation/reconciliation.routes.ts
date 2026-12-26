@@ -269,17 +269,16 @@ export const configureMpesa = createRoute({
   summary: "Set this school's paybill and Daraja credentials",
   description:
     "The school's own shortcode — money never routes through ours. "
-    + "Credentials are encrypted at rest and cannot be read back.",
+    + "Credentials are encrypted at rest and cannot be read back. With "
+    + "`registerUrls`, Safaricom is asked to send payments here once the "
+    + "settings are saved; `urlRegistration` on `GET /mpesa/settings` says "
+    + "what it answered.",
   middleware: [adminOnly],
   request: {
     body: jsonContentRequired(configureMpesaSchema, "Paybill and credentials"),
   },
   responses: {
     [HttpStatusCodes.OK]: jsonContent(mpesaSettingsSchema, "The stored configuration"),
-    [HttpStatusCodes.BAD_GATEWAY]: jsonContent(
-      notFoundSchema,
-      "Safaricom refused the URL registration; the credentials were still saved",
-    ),
     [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
       createErrorSchema(configureMpesaSchema),
       "Validation error, or encryption is not configured",

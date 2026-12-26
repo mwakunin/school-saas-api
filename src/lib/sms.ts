@@ -28,11 +28,50 @@ const SEND_TIMEOUT_MS = 15_000;
  */
 export const sentSms: Array<{ to: string; body: string }> = [];
 
+/**
+ * Whether a text that failed may be tried again, which turns on one question:
+ * could it have gone?
+ *
+ * `not_sent`  it cannot have: nothing was connected, or the provider said to
+ *             come back later. Safe to try again.
+ * `refused`   it cannot have, and trying again changes nothing: a wrong API
+ *             key, a malformed request.
+ * `unknown`   it may have. The request left and no usable answer came back, so
+ *             trying again risks texting a family twice.
+ */
+export type SmsFailure = "not_sent" | "refused" | "unknown";
+
 export class SmsError extends Error {
-  constructor(message: string, readonly cause?: unknown) {
+  constructor(message: string, readonly outcome: SmsFailure, readonly cause?: unknown) {
     super(message);
     this.name = "SmsError";
   }
+}
+
+/** Failures to connect at all. Anything not listed may have been sent. */
+const NEVER_CONNECTED = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+function neverConnected(err: unknown): boolean {
+  const code = err instanceof Error
+    ? (err.cause as { code?: unknown } | undefined)?.code
+    : undefined;
+  return typeof code === "string" && NEVER_CONNECTED.has(code);
+}
+
+/**
+ * What an HTTP error says about the message. 429 and 503 turn a request away
+ * before it is acted on, and every other 4xx says it was not acceptable. Any
+ * other 5xx may have come from a gateway that had already passed it on.
+ */
+function failureFor(status: number): SmsFailure {
+  if (status === 429 || status === 503)
+    return "not_sent";
+  return status >= 400 && status < 500 ? "refused" : "unknown";
 }
 
 /** What the provider says happened to one recipient. */
@@ -127,9 +166,9 @@ export async function sendSms(input: {
   }
 
   if (!smsEnabled) {
-    // Callers gate on `smsEnabled`; arriving here is a configuration bug
-    // rather than a deliberate opt-out, so it says so instead of failing quiet.
-    throw new SmsError("SMS is not configured (AT_USERNAME / AT_API_KEY)");
+    // A send was asked for and cannot happen. Said on the message's own row,
+    // where whoever pressed send will look.
+    throw new SmsError("SMS is not configured (AT_USERNAME / AT_API_KEY)", "refused");
   }
 
   const form = new URLSearchParams({
@@ -182,6 +221,7 @@ export async function sendSms(input: {
     if (!response.ok) {
       throw new SmsError(
         `Africa's Talking returned ${response.status}`,
+        failureFor(response.status),
         await response.text().catch(() => null),
       );
     }
@@ -191,7 +231,9 @@ export async function sendSms(input: {
   catch (err) {
     if (err instanceof SmsError)
       throw err;
-    throw new SmsError("Could not reach Africa's Talking", err);
+    throw neverConnected(err)
+      ? new SmsError("Could not reach Africa's Talking", "not_sent", err)
+      : new SmsError("No answer from Africa's Talking. The text may have been sent.", "unknown", err);
   }
 
   const recipient = payload?.SMSMessageData?.Recipients?.[0];
