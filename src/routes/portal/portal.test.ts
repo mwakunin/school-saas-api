@@ -5,7 +5,7 @@ import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
 import db from "@/db";
-import { guardians, studentGuardians, user } from "@/db/schema";
+import { guardians, memberships, studentGuardians, user } from "@/db/schema";
 import {
   addMembership,
   makeInvoice,
@@ -208,6 +208,79 @@ describe("parent portal", () => {
       expect(again.linked).toBe(0);
       expect(again.alreadyLinked).toBe(1);
       expect(again.children).toBe(1);
+    });
+  });
+
+  describe("access the school has ended", () => {
+    /** A parent who claimed their account, then had it revoked by the head. */
+    async function revokedParent() {
+      const ctx = await seed("alpha");
+      const phone = nextPhone();
+      const { guardian } = await ctx.family(phone, ["2026/001"]);
+      const parent = await guardianLogin(ctx.school.id, phone);
+      await post("/portal/claim", {}, jsonHeaders("alpha", parent));
+
+      const [membership] = await db
+        .select()
+        .from(memberships)
+        .where(eq(memberships.userId, parent.id));
+      const revoked = await app.request(`/memberships/${membership.id}`, {
+        method: "PATCH",
+        headers: jsonHeaders("alpha", ctx.office),
+        body: JSON.stringify({ isActive: false }),
+      });
+      expect(revoked.status).toBe(200);
+
+      return { ctx, parent, guardian, membership, phone };
+    }
+
+    const children = (parent: TestUser) =>
+      app.request("/portal/children", { headers: tenantHeaders("alpha", parent) });
+
+    it("cannot be taken back by claiming again", async () => {
+      const { parent, membership } = await revokedParent();
+
+      const again = await post("/portal/claim", {}, jsonHeaders("alpha", parent));
+
+      /*
+       * Claiming used to switch the membership back on, so a head who ended
+       * a parent's access (a custody order, an estranged relative) had ended
+       * it only until that parent next opened the page.
+       */
+      expect(again.status).toBe(403);
+      expect((await again.json()).message).toMatch(/office/i);
+      expect((await children(parent)).status).toBe(404);
+
+      const [row] = await db.select().from(memberships).where(eq(memberships.id, membership.id));
+      expect(row.isActive).toBe(false);
+    });
+
+    it("does not let them claim a record they never held", async () => {
+      const { ctx, parent, guardian, phone } = await revokedParent();
+      // The office unlinks the old record and enters the number again.
+      await db.update(guardians)
+        .set({ userId: null, phone: nextPhone() })
+        .where(eq(guardians.id, guardian.id));
+      const { guardian: fresh } = await ctx.family(phone, ["2026/002"]);
+
+      expect((await post("/portal/claim", {}, jsonHeaders("alpha", parent))).status).toBe(403);
+
+      const [row] = await db.select().from(guardians).where(eq(guardians.id, fresh.id));
+      expect(row.userId).toBeNull();
+    });
+
+    it("is given back by the office, and only the office", async () => {
+      const { ctx, parent, guardian } = await revokedParent();
+      const email = nextEmail();
+      await db.update(user).set({ email }).where(eq(user.id, parent.id));
+
+      const linked = await post(
+        `/guardians/${guardian.id}/link`,
+        { email },
+        jsonHeaders("alpha", ctx.office),
+      );
+      expect(linked.status).toBe(200);
+      expect((await children(parent)).status).toBe(200);
     });
   });
 

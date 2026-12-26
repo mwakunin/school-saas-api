@@ -45,14 +45,12 @@ export default function createApp() {
   // Better Auth owns everything under /api/auth — sign-in, OTP, sign-out.
   // Mounted before withSession so the handler manages its own cookies.
   //
-  // Rate limited by IP: these are the brute-force and enumeration targets, and
-  // the caller is by definition not yet authenticated.
-  app.on(
-    ["GET", "POST"],
-    "/api/auth/*",
-    rateLimits.auth(),
-    c => auth.handler(c.req.raw),
-  );
+  // Rate limited by IP: the caller is by definition not yet authenticated.
+  // The POSTs are the brute-force and enumeration targets. The GETs are mostly
+  // a page asking whether it is signed in, on every load, so they count apart:
+  // together, ten page loads locked a whole office out of signing in.
+  app.get("/api/auth/*", rateLimits.authRead(), c => auth.handler(c.req.raw));
+  app.post("/api/auth/*", rateLimits.auth(), c => auth.handler(c.req.raw));
 
   // Resolves the session onto every request; routes opt into requiring it.
   app.use(withSession);

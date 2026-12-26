@@ -5,7 +5,7 @@ import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
 import db from "@/db";
-import { invoiceLines, invoices } from "@/db/schema";
+import { invoiceLines, invoices, payments } from "@/db/schema";
 import {
   makeSchool,
   makeStream,
@@ -23,8 +23,13 @@ import {
  * press: idempotent, honest about who it could not bill, and copying figures
  * rather than pointing at them.
  */
+/** A fresh idempotency key per call: each one is its own act, never a retry. */
 function jsonHeaders(subdomain: string, user: TestUser) {
-  return { "content-type": "application/json", ...tenantHeaders(subdomain, user) };
+  return {
+    "content-type": "application/json",
+    "idempotency-key": crypto.randomUUID(),
+    ...tenantHeaders(subdomain, user),
+  };
 }
 
 async function post(path: string, body: unknown, headers: Record<string, string>) {
@@ -701,6 +706,99 @@ describe("fees", () => {
         billedCents: 1_800_000,
         paidCents: 500_000,
         balanceCents: 1_300_000,
+      });
+    });
+
+    describe("the same receipt sent twice", () => {
+      const slip = (studentId: string, amountCents = 500_000) => ({
+        studentId,
+        method: "bank",
+        amountCents,
+        reference: "SLIP-889",
+      });
+
+      it("is recorded once, and answered as it was the first time", async () => {
+        const { bursar, kids } = await billed("alpha");
+        const headers = jsonHeaders("alpha", bursar);
+
+        const first = await post("/payments", slip(kids[0].id), headers);
+        const again = await post("/payments", slip(kids[0].id), headers);
+
+        // A double click, or a retry after the answer was lost on the way
+        // back. Recorded twice, the family's balance is short by one receipt
+        // that never existed.
+        expect(first.status).toBe(201);
+        expect(again.status).toBe(201);
+        expect(again.headers.get("idempotent-replayed")).toBe("true");
+        expect(await again.json()).toEqual(await first.json());
+        expect(await db.select().from(payments)).toHaveLength(1);
+      });
+
+      it("is recorded once even when both arrive together", async () => {
+        const { bursar, kids } = await billed("alpha");
+        const headers = jsonHeaders("alpha", bursar);
+
+        const answers = await Promise.all(
+          Array.from({ length: 4 }, () => post("/payments", slip(kids[0].id), headers)),
+        );
+
+        expect(answers.map(r => r.status)).toEqual([201, 201, 201, 201]);
+        const ids = await Promise.all(answers.map(async r => (await r.json()).id));
+        expect(new Set(ids).size).toBe(1);
+        expect(await db.select().from(payments)).toHaveLength(1);
+      });
+
+      it("refuses one key for two different payments", async () => {
+        const { bursar, kids } = await billed("alpha");
+        const headers = jsonHeaders("alpha", bursar);
+
+        await post("/payments", slip(kids[0].id), headers);
+        const other = await post("/payments", slip(kids[1].id, 700_000), headers);
+
+        // Answering with the first payment would tell the bursar the second
+        // family's money was recorded when it was not.
+        expect(other.status).toBe(409);
+        expect(await db.select().from(payments)).toHaveLength(1);
+      });
+
+      it("lets a refused payment be corrected under the same key", async () => {
+        const { bursar, kids } = await billed("alpha");
+        const headers = jsonHeaders("alpha", bursar);
+
+        expect((await post("/payments", slip(kids[0].id, 0), headers)).status).toBe(422);
+        expect((await post("/payments", slip(kids[0].id), headers)).status).toBe(201);
+      });
+
+      it("keeps one person's keys apart from another's", async () => {
+        const { bursar, kids, school } = await billed("alpha");
+        const second = await signInAt(school.id, "bursar");
+        const key = { "idempotency-key": "receipt-book-0001" };
+
+        await post("/payments", slip(kids[0].id), { ...jsonHeaders("alpha", bursar), ...key });
+        const other = await post("/payments", slip(kids[0].id), { ...jsonHeaders("alpha", second), ...key });
+
+        expect(other.status).toBe(201);
+        expect(other.headers.get("idempotent-replayed")).toBeNull();
+        expect(await db.select().from(payments)).toHaveLength(2);
+      });
+
+      it.each([
+        ["no key", undefined],
+        ["a key too short to be unique", "1"],
+      ])("422s a payment sent with %s", async (_name, key) => {
+        const { bursar, kids } = await billed("alpha");
+        const { "idempotency-key": _fresh, ...headers } = jsonHeaders("alpha", bursar);
+
+        const res = await post("/payments", slip(kids[0].id), {
+          ...headers,
+          ...(key ? { "idempotency-key": key } : {}),
+        });
+
+        // Without one, a retry cannot be told from a second payment, so the
+        // caller is made to say which it is.
+        expect(res.status).toBe(422);
+        expect((await res.json()).error.issues[0].path).toEqual(["idempotency-key"]);
+        expect(await db.select().from(payments)).toHaveLength(0);
       });
     });
 

@@ -1,11 +1,12 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { createMiddleware } from "hono/factory";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 
-import type { AppBindings, TenantBindings } from "@/lib/types";
+import type { AfterCommit, AppBindings, TenantBindings } from "@/lib/types";
 
-import db, { appDb } from "@/db";
+import db from "@/db";
 import { memberships, schools } from "@/db/schema";
+import { runAsSchool } from "@/db/tenant-transaction";
 import env from "@/env";
 import { subdomainFrom } from "@/lib/subdomain";
 
@@ -53,16 +54,13 @@ async function resolveSchool(subdomain: string) {
 /**
  * Resolves the school from the subdomain and opens the tenant transaction.
  *
- * The transaction is the mechanism, not an implementation detail. `set_config`
- * with `is_local = true` scopes the setting to the transaction, so it is
- * discarded on COMMIT or ROLLBACK and cannot outlive the request. A plain
- * `SET` on a pooled connection would persist after the response and hand the
- * next request that borrowed the connection the previous tenant's identity —
- * the exact cross-tenant leak the policies exist to prevent, reintroduced by
- * the code that sets them up.
+ * `runAsSchool` sets `app.school_id` for the transaction and no longer, which
+ * is what every policy reads. Holding it open across `await next()` also makes
+ * each request atomic: a handler that throws halfway through leaves nothing
+ * behind.
  *
- * Holding a transaction open across `await next()` also makes each request
- * atomic: a handler that throws halfway through leaves nothing behind.
+ * Work left with `c.var.afterCommit` runs once that transaction has committed
+ * and given its connection back.
  */
 export const withTenant = createMiddleware<TenantBindings>(async (c, next) => {
   const subdomain = subdomainFrom(c.req.header("host"), env.ROOT_DOMAIN);
@@ -112,16 +110,12 @@ export const withTenant = createMiddleware<TenantBindings>(async (c, next) => {
   if (c.var.db)
     return next();
 
-  return appDb.transaction(async (tx) => {
-    // Parameterised, not interpolated. `set_config` takes the value as an
-    // argument, so a subdomain cannot escape into the statement — and the
-    // value here is a uuid from our own table regardless.
-    await tx.execute(
-      sql`SELECT set_config('app.school_id', ${school.id}, true)`,
-    );
+  const afterCommit: AfterCommit[] = [];
 
+  const committed = await runAsSchool(school.id, async (tx) => {
     c.set("school", school);
     c.set("db", tx);
+    c.set("afterCommit", work => void afterCommit.push(work));
 
     await next();
 
@@ -135,12 +129,23 @@ export const withTenant = createMiddleware<TenantBindings>(async (c, next) => {
      */
     if (c.res.status >= 400)
       throw new RollbackOnErrorStatus(c.res.status);
+
+    return true;
   }).catch((err) => {
     // The rollback did its job; the response the handler built still stands.
     if (err instanceof RollbackOnErrorStatus)
-      return;
+      return false;
     throw err;
   });
+
+  if (!committed)
+    return;
+
+  for (const work of afterCommit) {
+    const answer = await work(fn => runAsSchool(school.id, fn));
+    if (answer)
+      c.res = answer;
+  }
 });
 
 /** Internal signal: unwind the transaction but keep the handler's response. */

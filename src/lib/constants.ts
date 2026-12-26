@@ -16,6 +16,21 @@ export const ZOD_ERROR_CODES = {
 export const notFoundSchema = createMessageObjectSchema(HttpStatusPhrases.NOT_FOUND);
 export const unauthorizedSchema = createMessageObjectSchema(HttpStatusPhrases.UNAUTHORIZED);
 export const forbiddenSchema = createMessageObjectSchema(HttpStatusPhrases.FORBIDDEN);
+export const conflictSchema = createMessageObjectSchema(HttpStatusPhrases.CONFLICT);
+
+/** Names one act, so a retry of it is not mistaken for a second one (middlewares/idempotency.ts). */
+export const IDEMPOTENCY_HEADER = "idempotency-key";
+
+const idempotencyKey = z.string().openapi({
+  description:
+    "Names this act: 8 to 200 letters, digits, or . _ : - (a uuid will do). "
+    + "A new one for each act, the same one to retry it.",
+  example: "3f0c8a52-6f0e-4b53-9d0a-2f1f4c1f7a11",
+});
+
+/** Documents the header. `requireIdempotencyKey` is what enforces it. */
+export const idempotencyKeySchema = z.object({ [IDEMPOTENCY_HEADER]: idempotencyKey });
+export const optionalIdempotencyKeySchema = z.object({ [IDEMPOTENCY_HEADER]: idempotencyKey.optional() });
 
 /** Returned when a caller exceeds a rate limit. */
 /**

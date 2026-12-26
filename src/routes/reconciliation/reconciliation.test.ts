@@ -1,10 +1,10 @@
 import { eq } from "drizzle-orm";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
-import db from "@/db";
+import db, { appPool } from "@/db";
 import { allocations, mpesaTransactions, payments, schools } from "@/db/schema";
 import { generateCallbackToken } from "@/lib/crypto";
 import {
@@ -880,6 +880,98 @@ describe("reconciliation", () => {
         shortcode: null,
         credentialsConfigured: false,
         confirmationUrl: null,
+      });
+    });
+
+    describe("registering the URLs with Safaricom", () => {
+      afterEach(() => vi.restoreAllMocks());
+
+      /** Daraja's token endpoint answers; `onRegister` decides the rest. */
+      function stubDaraja(onRegister: (confirmationUrl: string) => Response) {
+        vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+          if (String(input).includes("/oauth/"))
+            return Response.json({ access_token: "token", expires_in: "3599" });
+          return onRegister(JSON.parse(String(init?.body)).ConfirmationURL);
+        });
+      }
+
+      function configure(admin: TestUser, overrides: Record<string, unknown> = {}) {
+        return app.request("/mpesa/settings", {
+          method: "PUT",
+          headers: jsonHeaders("gamma", admin),
+          body: JSON.stringify({
+            shortcode: "600638",
+            consumerKey: `key-${crypto.randomUUID()}`,
+            consumerSecret: "s",
+            registerUrls: true,
+            ...overrides,
+          }),
+        });
+      }
+
+      it("keeps the settings it says it saved when the answer is lost", async () => {
+        const school = await makeSchool({ subdomain: "gamma" });
+        const admin = await signInAt(school.id, "admin");
+
+        // Safaricom registers the URL, and the connection drops before it says so.
+        let registered = "";
+        stubDaraja((confirmationUrl) => {
+          registered = confirmationUrl;
+          throw new TypeError("fetch failed");
+        });
+
+        const res = await configure(admin);
+        expect(res.status).toBe(502);
+        expect((await res.json()).message).toContain("Credentials saved");
+
+        /*
+         * The 502 used to roll the save back, token included, while the
+         * message said it was kept. Safaricom was then posting real payments
+         * to an address that answered 404.
+         */
+        vi.restoreAllMocks();
+        const settings = await (await app.request("/mpesa/settings", {
+          headers: tenantHeaders("gamma", admin),
+        })).json();
+        expect(settings).toMatchObject({
+          shortcode: "600638",
+          credentialsConfigured: true,
+          confirmationUrl: registered,
+        });
+
+        const delivered = await app.request(new URL(registered).pathname, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(CONFIRMATION),
+        });
+        expect(delivered.status).toBe(200);
+        expect(await db.select().from(mpesaTransactions)).toHaveLength(1);
+      });
+
+      it("holds no database connection while it waits for Safaricom", async () => {
+        const school = await makeSchool({ subdomain: "gamma" });
+        const admin = await signInAt(school.id, "admin");
+
+        let busy = -1;
+        stubDaraja(() => {
+          busy = appPool.totalCount - appPool.idleCount;
+          return Response.json({ ResponseCode: "0", ResponseDescription: "Success" });
+        });
+
+        const res = await configure(admin);
+        expect(res.status).toBe(200);
+        expect(await res.json()).toMatchObject({ shortcode: "600638", credentialsConfigured: true });
+        expect(busy).toBe(0);
+      });
+
+      it("does not call Safaricom for settings it refused", async () => {
+        const school = await makeSchool({ subdomain: "gamma" });
+        const admin = await signInAt(school.id, "admin");
+        const onRegister = vi.fn(() => Response.json({ ResponseCode: "0" }));
+        stubDaraja(onRegister);
+
+        expect((await configure(admin, { shortcode: "not-a-paybill" })).status).toBe(422);
+        expect(onRegister).not.toHaveBeenCalled();
       });
     });
 

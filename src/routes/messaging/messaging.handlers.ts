@@ -1,8 +1,10 @@
+import type { Context } from "hono";
+
 import { and, asc, count, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 
 import type { AppDb } from "@/db";
-import type { TenantRouteHandler } from "@/lib/types";
+import type { AfterCommit, TenantBindings, TenantRouteHandler } from "@/lib/types";
 
 import {
   enrollments,
@@ -143,14 +145,14 @@ function fill(template: string, values: { name: string; school: string; amount?:
 }
 
 /**
- * Queues and sends a batch, writing a row per message either way.
+ * Writes a row per message, before anything is sent.
  *
- * The row is written BEFORE the provider is called and updated after, so a
- * message that vanishes into a timeout still exists as evidence something was
- * attempted. A school reconciling a bill against messages it can see needs the
- * failures as much as the successes.
+ * These commit with the request, and only then does `sendQueued` start. A text
+ * cannot be taken back, so there must be a record of it that nothing can take
+ * back either: written and sent in one transaction, a crash halfway through a
+ * batch lost every row and left no trace of the families already texted.
  */
-async function deliver(
+async function queue(
   db: AppDb,
   input: {
     schoolId: string;
@@ -160,65 +162,98 @@ async function deliver(
     messages: Array<{ recipient: Recipient; body: string }>;
   },
 ) {
+  // Ids chosen here, so each row is matched to its message by name and not by
+  // the order a RETURNING clause happens to come back in.
+  const queued = input.messages.map(message => ({
+    id: crypto.randomUUID(),
+    to: message.recipient.phone,
+    body: message.body,
+    recipient: message.recipient,
+  }));
+
+  if (queued.length > 0) {
+    await db.insert(smsMessages).values(queued.map(message => ({
+      id: message.id,
+      schoolId: input.schoolId,
+      guardianId: message.recipient.guardianId,
+      studentId: message.recipient.studentId,
+      toPhone: message.to,
+      body: message.body,
+      batchId: input.batchId,
+      kind: input.kind,
+      segments: segmentsFor(message.body),
+      requestedBy: input.actorId,
+    })));
+  }
+
+  return queued;
+}
+
+/**
+ * Sends what `queue` wrote, and records each outcome as it happens.
+ *
+ * Runs after the request has committed, one short transaction per message, so
+ * no connection is held while the provider is waited on.
+ *
+ * A row still `queued` afterwards means the process stopped, or the outcome
+ * could not be written. Nothing resends it: the text may well have gone, and
+ * texting a family twice is the mistake this is built to avoid. It stays
+ * visible in `GET /sms?status=queued` for a person to decide.
+ */
+async function sendQueued(
+  c: Pick<Context<TenantBindings>, "var">,
+  inTenant: Parameters<AfterCommit>[0],
+  queued: Array<{ id: string; to: string; body: string }>,
+) {
   let sent = 0;
   let failed = 0;
   let costCents = 0;
 
-  for (const message of input.messages) {
-    const [row] = await db
-      .insert(smsMessages)
-      .values({
-        schoolId: input.schoolId,
-        guardianId: message.recipient.guardianId,
-        studentId: message.recipient.studentId,
-        toPhone: message.recipient.phone,
-        body: message.body,
-        batchId: input.batchId,
-        kind: input.kind,
-        segments: segmentsFor(message.body),
-        requestedBy: input.actorId,
-      })
-      .returning({ id: smsMessages.id });
-
+  for (const message of queued) {
+    let outcome;
     try {
-      const result = await sendSms({ to: message.recipient.phone, body: message.body });
-
-      await db
-        .update(smsMessages)
-        .set({
-          status: result.accepted ? "sent" : "rejected",
-          statusReason: result.reason,
-          providerMessageId: result.providerMessageId,
-          // The provider's figure, not our estimate. `segments` is what we
-          // warned the bursar; this is what they will actually be billed.
-          costCents: result.costCents,
-          sentAt: result.accepted ? new Date() : null,
-        })
-        .where(eq(smsMessages.id, row.id));
-
-      if (result.accepted) {
-        sent += 1;
-        costCents += result.costCents ?? 0;
-      }
-      else {
-        failed += 1;
-      }
+      const result = await sendSms({ to: message.to, body: message.body });
+      outcome = {
+        status: result.accepted ? "sent" as const : "rejected" as const,
+        statusReason: result.reason,
+        providerMessageId: result.providerMessageId,
+        // The provider's figure, not our estimate. `segments` is what we
+        // warned the bursar; this is what they will actually be billed.
+        costCents: result.costCents,
+        sentAt: result.accepted ? new Date() : null,
+      };
     }
     catch (err) {
       /*
        * A provider outage fails this message, not the batch.
        *
-       * Letting it throw would abandon the remaining families with no record
-       * of who was reached — and the bursar would have no way to tell which
-       * half to retry.
+       * Letting it throw would abandon the remaining families, and the bursar
+       * would have no way to tell which half to retry.
        */
-      await db
+      outcome = {
+        status: "failed" as const,
+        statusReason: err instanceof Error ? err.message : "Send failed",
+      };
+    }
+
+    try {
+      await inTenant(tx => tx
         .update(smsMessages)
-        .set({
-          status: "failed",
-          statusReason: err instanceof Error ? err.message : "Send failed",
-        })
-        .where(eq(smsMessages.id, row.id));
+        .set(outcome)
+        .where(eq(smsMessages.id, message.id)));
+    }
+    catch (err) {
+      // Not `failed`: the text may have gone. The row stays `queued`, which
+      // says the outcome is unknown, and the families after it still get theirs.
+      c.var.logger.error({ err, smsMessageId: message.id }, "Could not record an SMS outcome");
+      continue;
+    }
+
+    if (outcome.status === "sent") {
+      sent += 1;
+      costCents += outcome.costCents ?? 0;
+    }
+    else {
       failed += 1;
     }
   }
@@ -286,7 +321,7 @@ export const resultsNotice: TenantRouteHandler<ResultsNoticeRoute> = async (c) =
   }
 
   return c.json(
-    await respond(c, db, { kind: "results", messages, skipped, dryRun: body.dryRun }),
+    await respond(c, { kind: "results", messages, skipped, dryRun: body.dryRun }),
     HttpStatusCodes.OK,
   );
 };
@@ -351,15 +386,14 @@ export const feeReminders: TenantRouteHandler<FeeRemindersRoute> = async (c) => 
   }
 
   return c.json(
-    await respond(c, db, { kind: "fees", messages, skipped, dryRun: body.dryRun }),
+    await respond(c, { kind: "fees", messages, skipped, dryRun: body.dryRun }),
     HttpStatusCodes.OK,
   );
 };
 
-/** Shared tail: preview, or send and log. */
+/** Shared tail: preview, or queue, log and send. */
 async function respond(
-  c: { var: { school: { id: string; name: string }; user?: { id: string } | null } },
-  db: AppDb,
+  c: Context<TenantBindings>,
   input: {
     kind: "results" | "fees";
     messages: Array<{ recipient: Recipient; body: string }>;
@@ -371,57 +405,64 @@ async function respond(
     (total, m) => total + segmentsFor(m.body),
     0,
   );
-  // A working figure for the preview only: Africa's Talking bills per unit and
-  // the real price comes back per message. 80 cents is the common Kenyan rate.
-  const estimatedCostCents = estimatedSegments * 80;
 
-  if (input.dryRun) {
-    return {
-      dryRun: true,
-      batchId: null,
-      recipients: input.messages.length,
-      estimatedSegments,
-      estimatedCostCents,
-      sent: 0,
-      failed: 0,
-      sample: input.messages.slice(0, 3).map(m => ({ to: m.recipient.phone, body: m.body })),
-      skipped: input.skipped,
-    };
-  }
+  const preview = {
+    dryRun: input.dryRun,
+    batchId: null as string | null,
+    recipients: input.messages.length,
+    estimatedSegments,
+    // A working figure only: Africa's Talking bills per unit and the real
+    // price comes back per message. 80 cents is the common Kenyan rate.
+    estimatedCostCents: estimatedSegments * 80,
+    sent: 0,
+    failed: 0,
+    pending: 0,
+    sample: input.messages.slice(0, 3).map(m => ({ to: m.recipient.phone, body: m.body })),
+    skipped: input.skipped,
+  };
+
+  if (input.dryRun)
+    return preview;
 
   const batchId = crypto.randomUUID();
-  const outcome = await deliver(db, {
+  const actorId = c.var.user!.id;
+  const queued = await queue(c.var.db, {
     schoolId: c.var.school.id,
-    actorId: c.var.user!.id,
+    actorId,
     kind: input.kind,
     batchId,
     messages: input.messages,
   });
 
-  await recordAudit(db, {
+  // Who set it going, committed with the messages it set going. What became of
+  // each one, and what it cost, is on the messages themselves.
+  await recordAudit(c.var.db, {
     schoolId: c.var.school.id,
-    actorId: c.var.user!.id,
+    actorId,
     action: "sms.queued",
     entityType: "sms_batch",
     entityId: batchId,
-    summary:
-      `Sent ${outcome.sent} ${input.kind} messages `
-      + `(${outcome.failed} failed) costing ${outcome.costCents} cents`,
+    summary: `Queued ${queued.length} ${input.kind} messages`,
     detail: { kind: input.kind, skipped: input.skipped.length },
   });
 
-  return {
-    dryRun: false,
-    batchId,
-    recipients: input.messages.length,
-    estimatedSegments,
-    // After sending, the provider's total — not the estimate.
-    estimatedCostCents: outcome.costCents,
-    sent: outcome.sent,
-    failed: outcome.failed,
-    sample: input.messages.slice(0, 3).map(m => ({ to: m.recipient.phone, body: m.body })),
-    skipped: input.skipped,
-  };
+  c.var.afterCommit(async (inTenant) => {
+    const outcome = await sendQueued(c, inTenant, queued);
+
+    return c.json({
+      ...preview,
+      batchId,
+      // After sending, the provider's total — not the estimate.
+      estimatedCostCents: outcome.costCents,
+      sent: outcome.sent,
+      failed: outcome.failed,
+      pending: queued.length - outcome.sent - outcome.failed,
+    }, HttpStatusCodes.OK);
+  });
+
+  // The caller waits for the answer above. This one is what a repeat of the
+  // request is told while the first is still sending.
+  return { ...preview, batchId, pending: queued.length };
 }
 
 export const listSms: TenantRouteHandler<ListSmsRoute> = async (c) => {

@@ -1558,6 +1558,33 @@ export const auditLog = pgTable("audit_log", {
 /** What an audit entry may record — taken from the column, never restated. */
 export type AuditAction = NonNullable<(typeof auditLog.$inferInsert)["action"]>;
 
+/**
+ * Acts that must not happen twice, by the key the caller gave each one.
+ *
+ * Not a record of the act — the payment and the messages are their own
+ * records. This is the answer the act got, kept so that a retry of it is
+ * answered the same way instead of being done again. See
+ * middlewares/idempotency.ts.
+ */
+export const idempotentRequests = pgTable("idempotent_requests", {
+  id: uuid().primaryKey().defaultRandom(),
+  schoolId: uuid().notNull().references(() => schools.id),
+  /** Keys are the caller's own: two people may pick the same one. */
+  userId: userRef("user_id").notNull().references(() => user.id),
+  key: text().notNull(),
+
+  /** What the key was used for, so it cannot answer for anything else. */
+  request: text().notNull(),
+  bodyHash: text().notNull(),
+
+  /** Null only inside the transaction that is still doing the work. */
+  status: integer(),
+  answer: text(),
+  createdAt: createdAt(),
+}, t => [
+  unique("idempotent_requests_school_user_key").on(t.schoolId, t.userId, t.key),
+]);
+
 export const TENANT_TABLES = [
   "memberships",
   "academic_years",
@@ -1585,6 +1612,7 @@ export const TENANT_TABLES = [
   "transition_certificates",
   "sms_messages",
   "audit_log",
+  "idempotent_requests",
 ] as const;
 
 // ---------------------------------------------------------------------------

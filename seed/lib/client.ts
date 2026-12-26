@@ -1,5 +1,5 @@
 import { eq } from "drizzle-orm";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 
 import app from "@/app";
 import db from "@/db";
@@ -111,6 +111,8 @@ export class Api {
         host: this.host,
         ...(body === undefined ? {} : { "content-type": "application/json" }),
         ...(this.cookie ? { cookie: this.cookie } : {}),
+        // Payments and texts need one, and nothing here is ever a retry.
+        ...(method === "POST" ? { "idempotency-key": randomUUID() } : {}),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
