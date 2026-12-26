@@ -22,10 +22,10 @@ import {
   user,
 } from "@/db/schema";
 import { GRADE_LEVELS, termsForYear } from "@/lib/academic-spine";
-import { sentOtps } from "@/lib/auth";
 import { sentEmails } from "@/lib/email";
 import { normalizeKenyanPhone } from "@/lib/phone";
 import { redis } from "@/lib/redis";
+import { sentSms } from "@/lib/sms";
 
 /**
  * Wipes every table between tests. Discovered dynamically so a new table
@@ -50,6 +50,7 @@ export async function resetDb() {
   // Captured mail is per-test state like anything else. Left uncleared, a
   // later test sees a previous one's messages and asserts against them.
   sentEmails.length = 0;
+  sentSms.length = 0;
 
   const { rows } = await pool.query<{ tablename: string }>(`
     SELECT tablename FROM pg_tables
@@ -83,6 +84,14 @@ export interface TestUser {
   headers: { cookie: string };
 }
 
+/** The sign-in code in the last text to a number. */
+export function lastCodeFor(phone: string): string {
+  const code = sentSms.findLast(m => m.to === phone)?.body.match(/\b\d{6}\b/)?.[0];
+  if (!code)
+    throw new Error(`No code was texted to ${phone}`);
+  return code;
+}
+
 /**
  * Signs a user in through the real phone+OTP flow rather than forging a
  * session row — that way the tests exercise the same code path production
@@ -105,9 +114,9 @@ export async function signIn(
   if (!sent.ok)
     throw new Error(`send-otp failed: ${sent.status} ${await sent.text()}`);
 
-  const code = sentOtps.get(normalized);
-  if (!code)
-    throw new Error(`No OTP captured for ${normalized}`);
+  const code = lastCodeFor(normalized);
+  // Signing in is not what the calling test is about, and neither is its text.
+  sentSms.splice(sentSms.findLastIndex(m => m.to === normalized), 1);
 
   const verified = await postJson("/api/auth/phone-number/verify", {
     phoneNumber: normalized,
@@ -198,8 +207,7 @@ export function dayFromNow(offset: number) {
 }
 
 /**
- * Signs up and signs in with email+password — the method that works while SMS
- * is deferred, and the right one for staff at a desk regardless.
+ * Signs up and signs in with email+password, the way staff do.
  */
 export async function signUpWithEmail(
   email: string,

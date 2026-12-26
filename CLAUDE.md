@@ -615,6 +615,16 @@ Linking an account to a guardian record happens two ways, and both are needed:
 - **`POST /portal/claim`** — self-service, matching a **verified** phone or email against what the school recorded. Verified is the whole safety of it: an unverified identifier would let anyone who knows a parent's number read a child's marks. A record another account already holds is never taken, because two parents can legitimately share a number and the first to claim it holds it. **Access the school has ended is not restored by claiming again** (403): only the office gives it back.
 - **`POST /guardians/{id}/link`** — the office, by email. The fallback for the ordinary case self-service cannot cover: a parent who signed up with different details, or who cannot receive SMS. The counter staff confirm identity in person, which is a stronger check than any identifier match, and it is audited.
 
+**Parents sign in with a code by text** (`lib/phone-codes.ts`), on the number the school already holds. Only receiving a code puts a number on an account, because holding a parent's number is what shows their children; Better Auth refuses one sent with a sign-up or an edit, and `phone-codes.test.ts` pins that. Things that are deliberate:
+
+- **Each number has its own limit**: one text a minute and five an hour, however the number is spelled and whoever asks. With three guesses to a code, that also bounds the guessing. It is the one limit that refuses when Redis is down, since nothing else bounds the bill.
+- **The platform pays for codes, not a school**, so they have no `sms_messages` row. The cost of each is logged.
+- **They are sent straight away, not through the outbox**: the person is waiting, and a code is worthless in five minutes. If the text does not go, the answer says so.
+- **In production they need Africa's Talking live** (`AT_ENV=production`). Otherwise the routes answer 404, because the sandbox accepts a text and delivers it to nobody.
+- **There are no passwords by phone.** Those routes of Better Auth's are switched off: a reset by phone would be taken as proof of the email address.
+
+A number that changes hands takes its account with it: whoever holds the SIM can sign in. When a parent reports a new number, the office changes it on the guardian record **and** ends the old account's access under `/memberships`.
+
 `withMembership` **loads** the membership; `requireMembershipRole` **refuses**. They used to be one thing, and that made `POST /portal/claim` unreachable by the only people who need it — a parent arrives with no membership and the claim is what grants them one. The 404 moved rather than went: an empty role set is refused with NOT_FOUND, so a signed-in stranger still cannot tell a school that exists from one that does not, while a member holding the wrong role gets an honest 403.
 
 Worth knowing when adding a route: every tenant router mounts at `/` and registers its middleware at `/*`, so a request inherits the middleware of every router mounted **before** it as well as its own. Route protection must therefore never depend on mount order — which is why the fix above was to change the middleware rather than to move the portal up the list.

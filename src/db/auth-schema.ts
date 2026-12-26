@@ -48,7 +48,7 @@ export const user = pgTable("user", {
     .defaultNow()
     .$onUpdate(() => new Date())
     .notNull(),
-  // Primary login identifier — phone + OTP, not email/password.
+  // How a parent signs in: a code texted here. Only receiving one sets it.
   phoneNumber: text("phone_number").unique(),
   phoneNumberVerified: boolean("phone_number_verified"),
   // Deviation 1: .notNull() added on top of the CLI output.

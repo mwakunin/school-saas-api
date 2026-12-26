@@ -131,7 +131,7 @@ export function rateLimit(options: RateLimitOptions) {
  * abuse and neither has a legitimate high-frequency use.
  */
 export const rateLimits = {
-  /** Sign-in, sign-up, OTP. Brute force and account enumeration. */
+  /** Sign-in and sign-up. Brute force and account enumeration. */
   auth: () => rateLimit({ points: 10, duration: 60, keyPrefix: "auth" }),
 
   /**
@@ -139,6 +139,14 @@ export const rateLimits = {
    * open page asks; there is nothing here to guess, so it only stops a flood.
    */
   authRead: () => rateLimit({ points: 300, duration: 60, keyPrefix: "auth-read" }),
+
+  /**
+   * Codes by text: asking for one, and entering it. Generous, because a phone
+   * network puts many people behind one address and a results notice sends them
+   * all here at once. What protects a number is its own limit, in
+   * `lib/phone-codes.ts`.
+   */
+  phoneCode: () => rateLimit({ points: 30, duration: 60, keyPrefix: "phone-code" }),
 
   /** Accepting an invitation. Hashes a password; a whole staff may do it at once. */
   invitation: () => rateLimit({ points: 30, duration: 60, keyPrefix: "invitation" }),
