@@ -30,6 +30,12 @@ export const transactionSchema = toZodV4SchemaTyped(
       /** Their balance, so the obvious candidate is obvious. */
       balanceCents: z.number().int(),
     })),
+    /** Whose account the money is on now. Null while it is on nobody's. */
+    matchedTo: z.object({
+      studentId: z.uuid(),
+      admissionNumber: z.string(),
+      name: z.string(),
+    }).nullable(),
   }),
 );
 
