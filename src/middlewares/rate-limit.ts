@@ -140,6 +140,9 @@ export const rateLimits = {
    */
   authRead: () => rateLimit({ points: 300, duration: 60, keyPrefix: "auth-read" }),
 
+  /** Accepting an invitation. Hashes a password; a whole staff may do it at once. */
+  invitation: () => rateLimit({ points: 30, duration: 60, keyPrefix: "invitation" }),
+
   /** STK push. Every call costs money and rings a real phone. */
   payment: () => rateLimit({ points: 5, duration: 300, keyPrefix: "pay" }),
 

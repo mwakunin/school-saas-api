@@ -243,6 +243,44 @@ export const memberships = pgTable("memberships", {
   oneOf("memberships_role_known", t.role, ["admin", "bursar", "teacher", "guardian"]),
 ]);
 
+/**
+ * Someone asked to join a school's staff, by email.
+ *
+ * Staff only: a guardian needs a link to their child's record, not a role, and
+ * gets it by claiming or from the office (CLAUDE.md §6).
+ *
+ * The link's token is not here. It is derived from the row's id under the
+ * server's secret (lib/invitations.ts), so a copy of this table opens nothing.
+ */
+export const invitations = pgTable("invitations", {
+  id: uuid().primaryKey().defaultRandom(),
+  schoolId: uuid().notNull().references(() => schools.id),
+  /** Lowercased, which is how Better Auth stores `user.email`. */
+  email: text().notNull(),
+  name: text().notNull(),
+  role: text().$type<"admin" | "bursar" | "teacher">().notNull(),
+  invitedBy: userRef("invited_by").notNull().references(() => user.id),
+  /** Never `expired`: that is `expires_at` having passed, and is worked out when read. */
+  status: text().$type<"pending" | "accepted" | "revoked">().default("pending").notNull(),
+  expiresAt: timestamp({ withTimezone: true }).notNull(),
+  acceptedAt: timestamp({ withTimezone: true }),
+  acceptedUserId: userRef("accepted_user_id").references(() => user.id),
+  createdAt: createdAt(),
+}, t => [
+  // One open invitation per address per school, so revoking it closes the door.
+  uniqueIndex("invitations_one_pending_per_email")
+    .on(t.schoolId, t.email)
+    .where(sql`${t.status} = 'pending'`),
+  index().on(t.schoolId, t.createdAt),
+  oneOf("invitations_role_known", t.role, ["admin", "bursar", "teacher"]),
+  oneOf("invitations_status_known", t.status, ["pending", "accepted", "revoked"]),
+  check("invitations_email_lowercase", sql`${t.email} = lower(${t.email})`),
+  check(
+    "invitations_accepted_by_someone",
+    sql`(${t.status} = 'accepted') = (${t.acceptedAt} IS NOT NULL AND ${t.acceptedUserId} IS NOT NULL)`,
+  ),
+]);
+
 // ---------------------------------------------------------------------------
 // 5.2 Academic spine
 // ---------------------------------------------------------------------------
@@ -1525,6 +1563,8 @@ export const auditLog = pgTable("audit_log", {
     | "certificate.issued"
     | "fees.changed"
     | "guardian.linked"
+    | "invitation.revoked"
+    | "invitation.sent"
     | "invoice.adjusted"
     | "invoice.voided"
     | "invoices.generated"
@@ -1562,6 +1602,8 @@ export const auditLog = pgTable("audit_log", {
     "certificate.issued",
     "fees.changed",
     "guardian.linked",
+    "invitation.revoked",
+    "invitation.sent",
     "invoice.adjusted",
     "invoice.voided",
     "invoices.generated",
@@ -1627,7 +1669,7 @@ export const idempotentRequests = pgTable("idempotent_requests", {
 export const outbox = pgTable("outbox", {
   id: uuid().primaryKey().defaultRandom(),
   schoolId: uuid().notNull().references(() => schools.id),
-  operation: text().$type<"sms.send" | "mpesa.register_urls" | "mpesa.match">().notNull(),
+  operation: text().$type<"sms.send" | "mpesa.register_urls" | "mpesa.match" | "invitation.send">().notNull(),
   subjectId: uuid().notNull(),
   status: text().$type<"pending" | "done" | "skipped" | "failed">().default("pending").notNull(),
   attempts: integer().default(0).notNull(),
@@ -1646,13 +1688,14 @@ export const outbox = pgTable("outbox", {
 }, t => [
   index("outbox_pending_index").on(t.availableAt).where(sql`${t.status} = 'pending'`),
   index().on(t.schoolId, t.operation, t.subjectId),
-  oneOf("outbox_operation_known", t.operation, ["sms.send", "mpesa.register_urls", "mpesa.match"]),
+  oneOf("outbox_operation_known", t.operation, ["sms.send", "mpesa.register_urls", "mpesa.match", "invitation.send"]),
   oneOf("outbox_status_known", t.status, ["pending", "done", "skipped", "failed"]),
   check("outbox_attempts_nonnegative", sql`${t.attempts} >= 0`),
 ]);
 
 export const TENANT_TABLES = [
   "memberships",
+  "invitations",
   "academic_years",
   "terms",
   "grade_levels",

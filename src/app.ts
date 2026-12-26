@@ -9,6 +9,7 @@ import curriculum from "@/routes/curriculum/curriculum.index";
 import fees from "@/routes/fees/fees.index";
 import health from "@/routes/health.route";
 import index from "@/routes/index.route";
+import invitations from "@/routes/invitations/invitations.index";
 import messaging from "@/routes/messaging/messaging.index";
 import portal from "@/routes/portal/portal.index";
 import reconciliation from "@/routes/reconciliation/reconciliation.index";
@@ -45,6 +46,13 @@ const unscopedRoutes = [
 ] as const;
 
 /**
+ * Accepting an invitation happens at a school but before anyone is signed in,
+ * so it is mounted ahead of the tenant routers, whose middleware asks every
+ * later path for a session.
+ */
+const signedOutTenantRoutes = [invitations] as unknown as readonly AppOpenAPI[];
+
+/**
  * Routers whose handlers see `school`, `membership` and `db` on the context.
  *
  * The cast is a limitation of Hono's types, not a hole in the guarantee.
@@ -71,7 +79,7 @@ const tenantRoutes = [
   portal,
 ] as unknown as readonly AppOpenAPI[];
 
-[...unscopedRoutes, ...tenantRoutes].forEach((route) => {
+[...unscopedRoutes, ...signedOutTenantRoutes, ...tenantRoutes].forEach((route) => {
   app.route("/", route);
 });
 

@@ -12,6 +12,10 @@ router.use(withMembership);
 router
   .openapi(routes.listStaff, handlers.listStaff)
   .openapi(routes.grantStaff, handlers.grantStaff)
-  .openapi(routes.updateStaff, handlers.updateStaff);
+  .openapi(routes.updateStaff, handlers.updateStaff)
+  .openapi(routes.inviteStaff, handlers.inviteStaff)
+  .openapi(routes.listInvitations, handlers.listInvitations)
+  .openapi(routes.resendInvitation, handlers.resendInvitation)
+  .openapi(routes.revokeInvitation, handlers.revokeInvitation);
 
 export default router;

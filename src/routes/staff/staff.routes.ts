@@ -5,6 +5,12 @@ import { createErrorSchema, createMessageObjectSchema, IdUUIDParamsSchema } from
 
 import { forbiddenSchema, notFoundSchema, unauthorizedSchema } from "@/lib/constants";
 import { requireMembershipRole } from "@/middlewares/auth";
+import {
+  createInvitationSchema,
+  invitationRefusalSchema,
+  invitationSchema,
+  listInvitationsQuerySchema,
+} from "@/routes/invitations/invitations.schemas";
 
 import {
   grantStaffSchema,
@@ -49,7 +55,8 @@ export const grantStaff = createRoute({
   path: "/memberships",
   summary: "Give someone a role here",
   description:
-    "The account must already exist. Idempotent, and a person may hold several "
+    "The account must already exist; `POST /invitations` is for someone new. "
+    + "Idempotent, and a person may hold several "
     + "roles at one school — a teacher who is also a parent is one login with "
     + "two memberships, which is why role lives here and not on the user.",
   middleware: [adminOnly],
@@ -93,6 +100,79 @@ export const updateStaff = createRoute({
   },
 });
 
+export const inviteStaff = createRoute({
+  tags,
+  method: "post",
+  path: "/invitations",
+  summary: "Invite someone to join the staff",
+  description:
+    "Emails them a link that works for a week. They need no account first: "
+    + "accepting sets one up, or adds the role to the one they have. Whether "
+    + "they already have an account is not said, because it is not this "
+    + "school's to know.",
+  middleware: [adminOnly],
+  request: { body: jsonContentRequired(createInvitationSchema, "Who, and as what") },
+  responses: {
+    [HttpStatusCodes.CREATED]: jsonContent(invitationSchema, "Invited; the email is on its way"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(
+      invitationRefusalSchema,
+      "They already have this role, or an open invitation",
+    ),
+    [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
+      createErrorSchema(createInvitationSchema),
+      "Validation error",
+    ),
+    ...errorResponses,
+  },
+});
+
+export const listInvitations = createRoute({
+  tags,
+  method: "get",
+  path: "/invitations",
+  summary: "Invitations nobody has answered yet",
+  middleware: [adminOnly],
+  request: { query: listInvitationsQuerySchema },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(z.array(invitationSchema), "Newest first"),
+    ...errorResponses,
+  },
+});
+
+export const resendInvitation = createRoute({
+  tags,
+  method: "post",
+  path: "/invitations/{id}/resend",
+  summary: "Send an invitation again",
+  description: "The same link, good for another week. Also revives one that ran out.",
+  middleware: [adminOnly],
+  request: { params: IdUUIDParamsSchema },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(invitationSchema, "The email is on its way"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(invitationRefusalSchema, "Already accepted or withdrawn"),
+    ...errorResponses,
+  },
+});
+
+export const revokeInvitation = createRoute({
+  tags,
+  method: "post",
+  path: "/invitations/{id}/revoke",
+  summary: "Withdraw an invitation",
+  description: "Its link stops working at once. For one sent to the wrong address.",
+  middleware: [adminOnly],
+  request: { params: IdUUIDParamsSchema },
+  responses: {
+    [HttpStatusCodes.NO_CONTENT]: { description: "Withdrawn" },
+    [HttpStatusCodes.CONFLICT]: jsonContent(invitationRefusalSchema, "Already accepted or withdrawn"),
+    ...errorResponses,
+  },
+});
+
 export type ListStaffRoute = typeof listStaff;
 export type GrantStaffRoute = typeof grantStaff;
 export type UpdateStaffRoute = typeof updateStaff;
+export type InviteStaffRoute = typeof inviteStaff;
+export type ListInvitationsRoute = typeof listInvitations;
+export type ResendInvitationRoute = typeof resendInvitation;
+export type RevokeInvitationRoute = typeof revokeInvitation;

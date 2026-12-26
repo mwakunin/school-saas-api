@@ -3,33 +3,37 @@ import { Resend } from "resend";
 import env from "@/env";
 
 /**
- * Transactional email. Only verification mail is sent today — booking
- * confirmations and receipts are not built yet.
+ * Transactional email: address verification, password resets and invitations.
  */
 
 /** Both halves are required together, so one check covers the feature. */
 export const emailEnabled = Boolean(env.RESEND_API_KEY && env.RESEND_FROM_EMAIL);
 
 /**
- * Whether a caller should attempt to send.
+ * How long to wait for Resend.
  *
- * Deliberately not the same question as `emailEnabled`, which decides policy —
- * Better Auth requires email verification exactly when real mail can go out,
- * and turning that on in the test environment would mean sign-up no longer
- * returns a session.
- *
- * Under test, `sendEmail` captures into `sentEmails` instead of calling
- * Resend, so senders must still run or nothing about them is ever exercised.
- * Gating them on `emailEnabled` would leave every notification test passing
- * without sending anything.
+ * Its client sets no limit, and the outbox works through its jobs in turn: one
+ * request that never came back would hold up everything queued behind it.
  */
-export const emailDeliverable = emailEnabled || env.NODE_ENV === "test";
+const SEND_TIMEOUT_MS = 15_000;
 
 const client = env.RESEND_API_KEY ? new Resend(env.RESEND_API_KEY) : null;
 
-/** Test seam: mail captured instead of sent when NODE_ENV=test. */
-export const sentEmails: Array<{ to: string; subject: string; body: string }> = [];
+export interface EmailMessage {
+  to: string;
+  subject: string;
+  body: string;
+  /**
+   * The same for every attempt at one email. Resend then delivers it once,
+   * though its answer to the first attempt never came.
+   */
+  idempotencyKey?: string;
+}
 
+/** Test seam: mail captured instead of sent when NODE_ENV=test. */
+export const sentEmails: EmailMessage[] = [];
+
+/** Its message names the kind of failure only: Resend's own can quote the address. */
 export class EmailError extends Error {
   constructor(message: string, readonly cause?: unknown) {
     super(message);
@@ -37,29 +41,40 @@ export class EmailError extends Error {
   }
 }
 
-export async function sendEmail(input: {
-  to: string;
-  subject: string;
-  body: string;
-}): Promise<void> {
+export async function sendEmail(input: EmailMessage): Promise<void> {
   if (env.NODE_ENV === "test") {
     sentEmails.push(input);
     return;
   }
 
   if (!client || !env.RESEND_FROM_EMAIL) {
-    // Callers gate on emailEnabled; reaching here means a configuration bug
-    // rather than a deliberate opt-out, so say so loudly.
+    // Without a provider, a developer still needs the link inside. Production
+    // cannot get here: env.ts requires RESEND_* there.
+    if (env.NODE_ENV === "development") {
+      console.warn(`[dev] Email to ${input.to}: ${input.subject}\n${input.body}`);
+      return;
+    }
     throw new EmailError("Email is not configured (RESEND_API_KEY / RESEND_FROM_EMAIL)");
   }
 
-  const { error } = await client.emails.send({
+  const sending = client.emails.send({
     from: env.RESEND_FROM_EMAIL,
     to: input.to,
     subject: input.subject,
     text: input.body,
+  }, { idempotencyKey: input.idempotencyKey });
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new EmailError("Resend did not answer in time")), SEND_TIMEOUT_MS);
   });
 
-  if (error)
-    throw new EmailError(`Resend rejected the message: ${error.message}`, error);
+  try {
+    const { error } = await Promise.race([sending, deadline]);
+    if (error)
+      throw new EmailError(`Resend refused the message (${error.name})`, error);
+  }
+  finally {
+    clearTimeout(timer);
+  }
 }

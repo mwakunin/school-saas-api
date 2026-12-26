@@ -5,13 +5,14 @@ import { requestId } from "hono/request-id";
 import { notFound, serveEmojiFavicon } from "stoker/middlewares";
 import { defaultHook } from "stoker/openapi";
 
+import { answerNoSoonerThan } from "@/middlewares/answer-time";
 import { withSession } from "@/middlewares/auth";
 import { pinoLogger } from "@/middlewares/pino-logger";
 import { rateLimits } from "@/middlewares/rate-limit";
 
 import type { AppBindings, AppOpenAPI, TenantBindings } from "./types";
 
-import { auth } from "./auth";
+import { auth, RESET_REQUEST_ANSWER_MS } from "./auth";
 import { onError } from "./on-error";
 
 export function createRouter() {
@@ -50,6 +51,12 @@ export default function createApp() {
   // a page asking whether it is signed in, on every load, so they count apart:
   // together, ten page loads locked a whole office out of signing in.
   app.get("/api/auth/*", rateLimits.authRead(), c => auth.handler(c.req.raw));
+  app.post(
+    "/api/auth/request-password-reset",
+    rateLimits.auth(),
+    answerNoSoonerThan(RESET_REQUEST_ANSWER_MS),
+    c => auth.handler(c.req.raw),
+  );
   app.post("/api/auth/*", rateLimits.auth(), c => auth.handler(c.req.raw));
 
   // Resolves the session onto every request; routes opt into requiring it.

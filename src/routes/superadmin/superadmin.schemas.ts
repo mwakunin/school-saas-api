@@ -83,8 +83,7 @@ export const onboardedSchoolSchema = toZodV4SchemaTyped(
  *
  * By email rather than by user id, because the person doing the onboarding has
  * the head teacher's email in front of them and no reason to know an opaque
- * id. The account must already exist — this plane grants access, it does not
- * create people, and an invitation flow is real work that has not been built.
+ * id. The account must already exist; an invitation is for someone who has none.
  *
  * It lives on the superadmin plane because of a bootstrap problem: the tenant
  * equivalent would have to be guarded by `admin`, and a freshly onboarded
