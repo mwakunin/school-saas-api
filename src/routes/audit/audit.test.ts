@@ -38,6 +38,21 @@ function post(path: string, body: unknown, headers: Record<string, string>) {
   return app.request(path, { method: "POST", headers, body: JSON.stringify(body) });
 }
 
+interface Entry {
+  actorId: string;
+  entityId: string;
+  summary: string;
+  detail: Record<string, any>;
+}
+
+/** The trail for one kind of act, newest first, as a head reads it. */
+async function entries(subdomain: string, admin: TestUser, action: string): Promise<Entry[]> {
+  const res = await app.request(`/audit-log?action=${action}`, {
+    headers: tenantHeaders(subdomain, admin),
+  });
+  return (await res.json()).entries;
+}
+
 async function seed(subdomain: string) {
   const school = await makeSchool({ subdomain });
   const blue = await makeStream(school, 4, "Blue");
@@ -101,6 +116,132 @@ describe("audit log", () => {
 
       expect(listed.entries).toHaveLength(1);
       expect(listed.entries[0].entityId).toBe(invoice.id);
+    });
+
+    it("records a discount with what the invoice came to before and after", async () => {
+      const ctx = await seed("alpha");
+      const invoice = await makeInvoice(ctx.school, ctx.student, { totalCents: 1_500_000 });
+
+      const res = await post(`/invoices/${invoice.id}/lines`, {
+        description: "Bursary",
+        amountCents: -1_400_000,
+      }, jsonHeaders("alpha", ctx.bursar));
+      expect(res.status).toBe(201);
+
+      const [entry] = await entries("alpha", ctx.admin, "invoice.adjusted");
+
+      // Forgiving fees moves money exactly as reversing a payment does, and is
+      // quieter: nothing leaves the till for anybody to miss.
+      expect(entry.entityId).toBe(invoice.id);
+      expect(entry.actorId).toBe(ctx.bursar.id);
+      expect(entry.summary).toContain("Bursary");
+      expect(entry.detail).toEqual({
+        studentId: ctx.student.id,
+        description: "Bursary",
+        amountCents: -1_400_000,
+        totalBeforeCents: 1_500_000,
+        totalAfterCents: 100_000,
+      });
+    });
+
+    it("records every change to a fee, with the old figure", async () => {
+      const ctx = await seed("alpha");
+      const grade4 = ctx.school.gradeLevels.find(g => g.sequence === 4)!;
+
+      const structure = await (await post("/fee-structures", {
+        termId: ctx.school.terms[0].id,
+        gradeLevelId: grade4.id,
+        boardingStatus: "day",
+        items: [{ name: "Tuition", amountCents: 1_500_000 }],
+      }, jsonHeaders("alpha", ctx.bursar))).json();
+
+      const withLunch = await (await post(`/fee-structures/${structure.id}/items`, {
+        name: "Lunch",
+        amountCents: 300_000,
+        isOptional: true,
+      }, jsonHeaders("alpha", ctx.bursar))).json();
+      const item = (name: string) =>
+        withLunch.items.find((i: { name: string }) => i.name === name);
+
+      await app.request(`/fee-items/${item("Tuition").id}`, {
+        method: "PATCH",
+        headers: jsonHeaders("alpha", ctx.bursar),
+        body: JSON.stringify({ amountCents: 1_200_000 }),
+      });
+      await app.request(`/fee-items/${item("Lunch").id}`, {
+        method: "DELETE",
+        headers: jsonHeaders("alpha", ctx.bursar),
+      });
+
+      const recorded = await entries("alpha", ctx.admin, "fees.changed");
+      expect(recorded).toHaveLength(4);
+      expect(recorded.every(e => e.entityId === structure.id)).toBe(true);
+
+      // An invoice copies the fee when it is made, so the entry is the only
+      // place that still says what the fee was.
+      const lowered = recorded.find(e => e.detail.change === "updated")!;
+      expect(lowered.detail.before).toMatchObject({ name: "Tuition", amountCents: 1_500_000 });
+      expect(lowered.detail.after).toMatchObject({ name: "Tuition", amountCents: 1_200_000 });
+
+      const removed = recorded.find(e => e.detail.change === "removed")!;
+      expect(removed.detail.before).toMatchObject({ name: "Lunch", amountCents: 300_000 });
+    });
+
+    it("records a term's invoicing once, and a preview of it not at all", async () => {
+      const ctx = await seed("alpha");
+      const grade4 = ctx.school.gradeLevels.find(g => g.sequence === 4)!;
+      await post("/fee-structures", {
+        termId: ctx.school.terms[0].id,
+        gradeLevelId: grade4.id,
+        boardingStatus: "day",
+        items: [{ name: "Tuition", amountCents: 1_500_000 }],
+      }, jsonHeaders("alpha", ctx.bursar));
+
+      const run = (dryRun: boolean) => post("/invoices/generate", {
+        termId: ctx.school.terms[0].id,
+        issuedOn: "2026-01-06",
+        dryRun,
+      }, jsonHeaders("alpha", ctx.bursar));
+
+      await run(true);
+      expect(await entries("alpha", ctx.admin, "invoices.generated")).toHaveLength(0);
+
+      await run(false);
+      // Nobody is left to bill, so the second press did nothing worth recording.
+      await run(false);
+
+      const recorded = await entries("alpha", ctx.admin, "invoices.generated");
+      expect(recorded).toHaveLength(1);
+      expect(recorded[0].entityId).toBe(ctx.school.terms[0].id);
+      expect(recorded[0].detail).toMatchObject({ created: 1, totalBilledCents: 1_500_000 });
+    });
+
+    it("records a paybill change with both numbers and neither secret", async () => {
+      const ctx = await seed("alpha");
+      const configure = (shortcode: string) => app.request("/mpesa/settings", {
+        method: "PUT",
+        headers: jsonHeaders("alpha", ctx.admin),
+        body: JSON.stringify({
+          shortcode,
+          consumerKey: "a-consumer-key",
+          consumerSecret: "a-consumer-secret",
+          registerUrls: false,
+        }),
+      });
+
+      expect((await configure("600111")).status).toBe(200);
+      expect((await configure("600222")).status).toBe(200);
+
+      const recorded = await entries("alpha", ctx.admin, "mpesa.settings_changed");
+      expect(recorded).toHaveLength(2);
+
+      // Whoever controls this number receives every parent's fees.
+      const [latest] = recorded;
+      expect(latest.actorId).toBe(ctx.admin.id);
+      expect(latest.summary).toContain("600111");
+      expect(latest.summary).toContain("600222");
+      expect(latest.detail).toEqual({ shortcodeBefore: "600111", shortcodeAfter: "600222" });
+      expect(JSON.stringify(recorded)).not.toContain("a-consumer");
     });
 
     it("resolves the actor to a name, not an opaque id", async () => {

@@ -597,6 +597,7 @@ export const configureMpesa: TenantRouteHandler<ConfigureMpesaRoute> = async (c)
   const [existing] = await db
     .select({
       mpesaCallbackToken: schools.mpesaCallbackToken,
+      mpesaShortcode: schools.mpesaShortcode,
     })
     .from(schools)
     .limit(1)
@@ -650,6 +651,23 @@ export const configureMpesa: TenantRouteHandler<ConfigureMpesaRoute> = async (c)
       mpesaCredentials: schools.mpesaCredentials,
       mpesaCallbackToken: schools.mpesaCallbackToken,
     });
+
+  /*
+   * Whoever controls this number receives every parent's fees, which makes it
+   * the one setting worth redirecting quietly. The credentials are not in the
+   * entry: only that they were saved, which they are on every call.
+   */
+  await recordAudit(db, {
+    schoolId: c.var.school.id,
+    actorId: c.var.user!.id,
+    action: "mpesa.settings_changed",
+    entityType: "school",
+    entityId: c.var.school.id,
+    summary: existing.mpesaShortcode && existing.mpesaShortcode !== body.shortcode
+      ? `Changed the M-Pesa number from ${existing.mpesaShortcode} to ${body.shortcode}`
+      : `Saved M-Pesa credentials for ${body.shortcode}`,
+    detail: { shortcodeBefore: existing.mpesaShortcode, shortcodeAfter: body.shortcode },
+  });
 
   const settings = settingsFor(updated);
 
