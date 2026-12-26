@@ -301,6 +301,20 @@ describe("the outbox worker", () => {
     expect(one.done + two.done).toBe(1);
   });
 
+  it("dates a job from when it was queued, not from when its transaction began", async () => {
+    const school = await makeSchool();
+    const [earlier, later] = [randomUUID(), randomUUID()];
+
+    // This transaction starts first, and waits its turn while another queues.
+    await runAsSchool(school.id, async (tx) => {
+      await queued(school.id, earlier);
+      await enqueue(tx, [{ schoolId: school.id, operation: "sms.send", subjectId: later }]);
+    });
+
+    const { rows } = await pool.query("SELECT subject_id FROM outbox ORDER BY created_at");
+    expect(rows.map(row => row.subject_id)).toEqual([earlier, later]);
+  });
+
   it("lets a request enqueue but not mark a job done", async () => {
     const school = await makeSchool();
     const subjectId = await queued(school.id);

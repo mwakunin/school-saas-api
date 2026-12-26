@@ -1662,8 +1662,9 @@ export const idempotentRequests = pgTable("idempotent_requests", {
  * again when it runs, so work that is no longer wanted is skipped.
  *
  * `subjectId` has no foreign key, because it points at a different table per
- * operation. The runtime role may add to this table and read it, never change
- * it: a handler that could mark a job done could also suppress one.
+ * operation, or at none: a paybill has no row, so `registrationSubject` stands
+ * for it. The runtime role may add to this table and read it, never change it:
+ * a handler that could mark a job done could also suppress one.
  */
 export const outbox = pgTable("outbox", {
   id: uuid().primaryKey().defaultRandom(),

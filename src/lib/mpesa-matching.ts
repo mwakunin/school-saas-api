@@ -1,6 +1,6 @@
 import type { AnyColumn } from "drizzle-orm";
 
-import { and, asc, count, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, count, eq, isNull, notExists, sql } from "drizzle-orm";
 import { Buffer } from "node:buffer";
 
 import type { AppDb } from "@/db";
@@ -169,16 +169,29 @@ export async function allocateTransaction(
 }
 
 /**
+ * Waiting, and never credited to anyone: what the matcher may decide by itself.
+ *
+ * One whose payment was reversed is waiting too, but a person has said that
+ * its reference misled. Matching it by that reference would only repeat the
+ * mistake, so it stays in the queue until someone allocates it by hand.
+ */
+function matchable(db: AppDb) {
+  return and(
+    eq(mpesaTransactions.status, "unmatched"),
+    notExists(db
+      .select({ id: payments.id })
+      .from(payments)
+      .where(eq(payments.mpesaTransactionId, mpesaTransactions.id))),
+  );
+}
+
+/**
  * Matches one confirmation, just after it arrived.
  *
  * Queued by the webhook in the transaction that stores the confirmation, so a
  * parent who typed the right number sees the balance move without anyone
  * running a sweep. The rule is the same strict one: a reference that names
  * nobody, or two children, stays in the queue for a person.
- *
- * Once per confirmation, never again. One whose payment was later reversed is
- * back in the queue because a person said the match was wrong, and matching it
- * by its reference would only repeat the mistake.
  */
 export async function matchOnArrival(job: {
   schoolId: string;
@@ -188,10 +201,7 @@ export async function matchOnArrival(job: {
     const [transaction] = await tx
       .select()
       .from(mpesaTransactions)
-      .where(and(
-        eq(mpesaTransactions.id, job.subjectId),
-        eq(mpesaTransactions.status, "unmatched"),
-      ))
+      .where(and(eq(mpesaTransactions.id, job.subjectId), matchable(tx)))
       .for("update");
 
     // Someone got to it first: a sweep, or a bursar.
@@ -305,7 +315,7 @@ export async function matchUnallocated(
   const pending = await db
     .select()
     .from(mpesaTransactions)
-    .where(and(eq(mpesaTransactions.status, "unmatched"), beyondCursor))
+    .where(and(matchable(db), beyondCursor))
     .orderBy(asc(mpesaTransactions.transactedAt), asc(mpesaTransactions.id))
     .limit(batchSize)
     .for("update");
@@ -348,7 +358,7 @@ export async function matchUnallocated(
         .select({ left: count() })
         .from(mpesaTransactions)
         .where(and(
-          eq(mpesaTransactions.status, "unmatched"),
+          matchable(db),
           sql`(${mpesaTransactions.transactedAt}, ${mpesaTransactions.id}) > (${reached.transactedAt.toISOString()}::timestamptz, ${reached.id}::uuid)`,
         ))
         .then(([row]) => row.left)
