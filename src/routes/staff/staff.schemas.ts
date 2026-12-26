@@ -30,9 +30,8 @@ export const grantStaffSchema = toZodV4SchemaTyped(
     /**
      * By email, because that is what a head has in front of them.
      *
-     * The account must already exist — this grants access, it does not create
-     * people. An invitation flow is real work and is not built; saying so is
-     * better than a half one.
+     * The account must already exist. `POST /invitations` is for someone who
+     * has none.
      */
     email: z.email(),
     role: membershipRole,

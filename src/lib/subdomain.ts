@@ -42,6 +42,16 @@ export function schoolOriginPattern(baseUrl: string, rootDomain: string): string
   return `${protocol}//*.${rootDomain.trim().toLowerCase()}${port ? `:${port}` : ""}`;
 }
 
+/**
+ * One school's address, for a link in an email: `https://stmarys.example.co.ke`.
+ *
+ * Built from the school on file and our own settings, never copied out of a
+ * request, so nobody can make a link we send open somewhere else.
+ */
+export function schoolOrigin(baseUrl: string, rootDomain: string, subdomain: string): string {
+  return schoolOriginPattern(baseUrl, rootDomain).replace("*", subdomain);
+}
+
 /** A school subdomain: lowercase alphanumeric with internal hyphens. */
 const SUBDOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 

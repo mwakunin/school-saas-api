@@ -1,14 +1,78 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { phoneNumber } from "better-auth/plugins";
+import { and, eq, ne } from "drizzle-orm";
 
 import { authDb } from "@/db";
 import * as authSchema from "@/db/auth-schema";
 import env from "@/env";
 
+import type { EmailMessage } from "./email";
+
 import { emailEnabled, sendEmail } from "./email";
-import { normalizeKenyanPhone, PLACEHOLDER_EMAIL_DOMAIN } from "./phone";
-import { schoolOriginPattern } from "./subdomain";
+import { errorLine, summarizeError } from "./error-summary";
+import { logger } from "./logger";
+import { isDeliverableEmail, normalizeKenyanPhone, PLACEHOLDER_EMAIL_DOMAIN } from "./phone";
+import { schoolOrigin, schoolOriginPattern, subdomainFrom } from "./subdomain";
+
+/** Better Auth's own limits, named so the invitation route asks for the same. */
+export const PASSWORD_MIN_LENGTH = 10;
+export const PASSWORD_MAX_LENGTH = 128;
+
+/**
+ * How long a request for a reset link takes to answer, whatever happens behind
+ * it (middlewares/answer-time.ts). An address with an account takes a little
+ * more work than one without, and the wait must not tell which is which.
+ */
+export const RESET_REQUEST_ANSWER_MS = 1_000;
+
+/**
+ * Better Auth's own log lines, through the process's logger.
+ *
+ * It logs an unexpected error whole, and a database error carries its
+ * parameters: a reset token being looked up, somebody's address.
+ */
+export function logForBetterAuth(
+  level: "debug" | "info" | "warn" | "error",
+  message: string,
+  ...details: unknown[]
+): void {
+  logger[level](
+    { source: "better-auth", ...(details.length > 0 ? { detail: details.map(errorLine) } : {}) },
+    summarizeError(message).message,
+  );
+}
+
+/**
+ * Sends a password email without its failure reaching the answer. A request
+ * that failed only for real accounts would say who has one, and a notice that
+ * failed must not report a finished change as one that did not happen.
+ */
+async function sendQuietly(userId: string, what: string, mail: EmailMessage): Promise<void> {
+  try {
+    await sendEmail(mail);
+  }
+  catch (err) {
+    logger.error({ userId, error: errorLine(err) }, `Could not send the ${what}`);
+  }
+}
+
+/**
+ * Where a password email's link opens: the school the person asked from, or
+ * the platform's own address if they asked from there.
+ *
+ * Only the subdomain is taken from the request, and only once it has parsed as
+ * a school under our own domain. Anyone can ask for a link to somebody else's
+ * account, so nothing else they send may decide where it leads.
+ */
+function resetPage(request: Request | undefined, token: string): string {
+  const subdomain = subdomainFrom(request?.headers.get("host") ?? undefined, env.ROOT_DOMAIN);
+  const link = new URL("/reset-password", subdomain
+    ? schoolOrigin(env.BETTER_AUTH_URL, env.ROOT_DOMAIN, subdomain)
+    : env.BETTER_AUTH_URL);
+  link.searchParams.set("token", token);
+  return link.href;
+}
 
 /**
  * Test seam: the most recent OTP issued per phone number. Populated only when
@@ -78,7 +142,12 @@ export const auth = betterAuth({
   database: drizzleAdapter(authDb, {
     provider: "pg",
     schema: authSchema,
+    // A reset spends its link, ends the sessions and saves the password, or
+    // does none of them. Off by default for this adapter.
+    transaction: true,
   }),
+
+  logger: { log: logForBetterAuth },
 
   emailAndPassword: {
     enabled: true,
@@ -96,7 +165,59 @@ export const auth = betterAuth({
      * Off in dev and test only because there is no mail provider there.
      */
     requireEmailVerification: emailEnabled,
-    minPasswordLength: 10,
+    minPasswordLength: PASSWORD_MIN_LENGTH,
+    maxPasswordLength: PASSWORD_MAX_LENGTH,
+
+    /*
+     * A forgotten password, reset by email. Nobody resets it for someone else,
+     * and no school ever sees the link: one login can belong to several
+     * schools, and one school's head must not be able to walk into another.
+     */
+    resetPasswordTokenExpiresIn: 60 * 60,
+    async sendResetPassword({ user: person, token }, request) {
+      // Someone who signed up by phone has an address that receives nothing.
+      if (!isDeliverableEmail(person.email))
+        return;
+      // Not awaited: the provider's time would show in the answer.
+      void sendQuietly(person.id, "password reset link", {
+        to: person.email,
+        subject: "Reset your password",
+        body: `Hello ${person.name},\n\n`
+          + `Someone asked to reset your password. Open this link to choose a new one:\n\n${resetPage(request, token)}\n\n`
+          + "The link works once, for one hour. If you did not ask for this, you can ignore it: your password has not changed.",
+      });
+    },
+
+    // A reset often follows "someone else knows my password".
+    revokeSessionsOnPasswordReset: true,
+    async onPasswordReset({ user: person }) {
+      logger.info({ userId: person.id }, "Password reset");
+
+      /*
+       * Following the link proved the address. An account signed up with
+       * somebody else's address is theirs from here, so any other way into it
+       * goes too; its old password and sessions went with the reset.
+       */
+      if (!person.emailVerified) {
+        await authDb.transaction(async (tx) => {
+          await tx.delete(authSchema.account).where(and(
+            eq(authSchema.account.userId, person.id),
+            ne(authSchema.account.providerId, "credential"),
+          ));
+          await tx.update(authSchema.user)
+            .set({ emailVerified: true })
+            .where(eq(authSchema.user.id, person.id));
+        });
+      }
+
+      void sendQuietly(person.id, "password changed notice", {
+        to: person.email,
+        subject: "Your password was changed",
+        body: `Hello ${person.name},\n\n`
+          + "Your password was changed, and every device that was signed in has been signed out.\n\n"
+          + "If you did not do this, tell your school straight away.",
+      });
+    },
   },
 
   emailVerification: {

@@ -9,6 +9,12 @@ import {
   unauthorizedSchema,
 } from "@/lib/constants";
 import { requireAuth, requireRole } from "@/middlewares/auth";
+import {
+  createInvitationSchema,
+  invitationRefusalSchema,
+  invitationSchema,
+  listInvitationsQuerySchema,
+} from "@/routes/invitations/invitations.schemas";
 
 import {
   createSchoolSchema,
@@ -115,8 +121,8 @@ export const grantMembership = createRoute({
     "Onboarding a school leaves nobody able to sign into it, so this is what "
     + "makes it usable: the first admin has to be granted from outside the "
     + "tenant, because the tenant-side equivalent would be guarded by a role "
-    + "that does not exist yet. The account must already exist — this grants "
-    + "access rather than creating people. Idempotent: granting a role someone "
+    + "that does not exist yet. The account must already exist; inviting is for "
+    + "someone who has none. Idempotent: granting a role someone "
     + "already holds returns it rather than failing.",
   middleware: guard,
   request: {
@@ -135,7 +141,93 @@ export const grantMembership = createRoute({
   },
 });
 
+/** An invitation belongs to the school in the path, so both are named. */
+const invitationParams = z.object({ id: z.uuid(), invitationId: z.uuid() });
+
+export const inviteStaff = createRoute({
+  tags,
+  method: "post",
+  path: "/superadmin/schools/{id}/invitations",
+  summary: "Invite a school's first administrator",
+  description:
+    "What onboarding ends with: the head is emailed a link and sets up their own "
+    + "account, and invites everyone else from inside the school. The three "
+    + "routes below exist for the same reason. Until somebody accepts, nobody "
+    + "inside the school can send it again or withdraw one sent to the wrong "
+    + "address.",
+  middleware: guard,
+  request: {
+    params: IdUUIDParamsSchema,
+    body: jsonContentRequired(createInvitationSchema, "Who, and as what"),
+  },
+  responses: {
+    [HttpStatusCodes.CREATED]: jsonContent(invitationSchema, "Invited; the email is on its way"),
+    [HttpStatusCodes.NOT_FOUND]: jsonContent(notFoundSchema, "No such school"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(
+      invitationRefusalSchema,
+      "They already have this role, or an open invitation",
+    ),
+    [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
+      createErrorSchema(createInvitationSchema),
+      "Validation error",
+    ),
+    [HttpStatusCodes.UNAUTHORIZED]: jsonContent(unauthorizedSchema, "Not signed in"),
+    [HttpStatusCodes.FORBIDDEN]: jsonContent(forbiddenSchema, "Not a superadmin"),
+  },
+});
+
+export const listInvitations = createRoute({
+  tags,
+  method: "get",
+  path: "/superadmin/schools/{id}/invitations",
+  summary: "A school's unanswered invitations",
+  middleware: guard,
+  request: { params: IdUUIDParamsSchema, query: listInvitationsQuerySchema },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(z.array(invitationSchema), "Newest first"),
+    [HttpStatusCodes.NOT_FOUND]: jsonContent(notFoundSchema, "No such school"),
+    [HttpStatusCodes.UNAUTHORIZED]: jsonContent(unauthorizedSchema, "Not signed in"),
+    [HttpStatusCodes.FORBIDDEN]: jsonContent(forbiddenSchema, "Not a superadmin"),
+  },
+});
+
+export const resendInvitation = createRoute({
+  tags,
+  method: "post",
+  path: "/superadmin/schools/{id}/invitations/{invitationId}/resend",
+  summary: "Send a school's invitation again",
+  middleware: guard,
+  request: { params: invitationParams },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(invitationSchema, "The email is on its way"),
+    [HttpStatusCodes.NOT_FOUND]: jsonContent(notFoundSchema, "No such school or invitation"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(invitationRefusalSchema, "Already accepted or withdrawn"),
+    [HttpStatusCodes.UNAUTHORIZED]: jsonContent(unauthorizedSchema, "Not signed in"),
+    [HttpStatusCodes.FORBIDDEN]: jsonContent(forbiddenSchema, "Not a superadmin"),
+  },
+});
+
+export const revokeInvitation = createRoute({
+  tags,
+  method: "post",
+  path: "/superadmin/schools/{id}/invitations/{invitationId}/revoke",
+  summary: "Withdraw a school's invitation",
+  middleware: guard,
+  request: { params: invitationParams },
+  responses: {
+    [HttpStatusCodes.NO_CONTENT]: { description: "Withdrawn" },
+    [HttpStatusCodes.NOT_FOUND]: jsonContent(notFoundSchema, "No such school or invitation"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(invitationRefusalSchema, "Already accepted or withdrawn"),
+    [HttpStatusCodes.UNAUTHORIZED]: jsonContent(unauthorizedSchema, "Not signed in"),
+    [HttpStatusCodes.FORBIDDEN]: jsonContent(forbiddenSchema, "Not a superadmin"),
+  },
+});
+
 export type ListRoute = typeof list;
 export type CreateRoute = typeof create;
 export type SetStatusRoute = typeof setStatus;
 export type GrantMembershipRoute = typeof grantMembership;
+export type InviteStaffRoute = typeof inviteStaff;
+export type ListInvitationsRoute = typeof listInvitations;
+export type ResendInvitationRoute = typeof resendInvitation;
+export type RevokeInvitationRoute = typeof revokeInvitation;

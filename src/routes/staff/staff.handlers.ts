@@ -6,8 +6,18 @@ import type { TenantRouteHandler } from "@/lib/types";
 
 import { memberships, schools, user } from "@/db/schema";
 import { recordAudit } from "@/lib/audit";
+import * as invitations from "@/lib/invitations";
+import { invitationBody, refuseInvitation } from "@/routes/invitations/invitations.shared";
 
-import type { GrantStaffRoute, ListStaffRoute, UpdateStaffRoute } from "./staff.routes";
+import type {
+  GrantStaffRoute,
+  InviteStaffRoute,
+  ListInvitationsRoute,
+  ListStaffRoute,
+  ResendInvitationRoute,
+  RevokeInvitationRoute,
+  UpdateStaffRoute,
+} from "./staff.routes";
 
 /** Field-level 422, shaped like the one `defaultHook` produces for Zod. */
 function fieldError(path: string[], message: string) {
@@ -82,8 +92,7 @@ export const grantStaff: TenantRouteHandler<GrantStaffRoute> = async (c) => {
     return c.json(
       fieldError(
         ["email"],
-        "Nobody has signed up with that address yet. Ask them to create an "
-        + "account first, then grant it here.",
+        "Nobody has signed up with that address yet. Send them an invitation instead.",
       ),
       HttpStatusCodes.UNPROCESSABLE_ENTITY,
     );
@@ -219,4 +228,51 @@ export const updateStaff: TenantRouteHandler<UpdateStaffRoute> = async (c) => {
     isActive: updated.isActive,
     createdAt: updated.createdAt.toISOString(),
   }, HttpStatusCodes.OK);
+};
+
+export const inviteStaff: TenantRouteHandler<InviteStaffRoute> = async (c) => {
+  try {
+    const invited = await invitations.createInvitation(c.var.db, {
+      ...c.req.valid("json"),
+      schoolId: c.var.school.id,
+      actorId: c.var.user!.id,
+    });
+    return c.json(invitationBody(invited), HttpStatusCodes.CREATED);
+  }
+  catch (err) {
+    return refuseInvitation(c, err) as never;
+  }
+};
+
+export const listInvitations: TenantRouteHandler<ListInvitationsRoute> = async (c) => {
+  const rows = await invitations.listInvitations(c.var.db, c.req.valid("query"));
+  return c.json(rows.map(invitationBody), HttpStatusCodes.OK);
+};
+
+export const resendInvitation: TenantRouteHandler<ResendInvitationRoute> = async (c) => {
+  try {
+    const sent = await invitations.resendInvitation(c.var.db, {
+      schoolId: c.var.school.id,
+      invitationId: c.req.valid("param").id,
+      actorId: c.var.user!.id,
+    });
+    return c.json(invitationBody(sent), HttpStatusCodes.OK);
+  }
+  catch (err) {
+    return refuseInvitation(c, err) as never;
+  }
+};
+
+export const revokeInvitation: TenantRouteHandler<RevokeInvitationRoute> = async (c) => {
+  try {
+    await invitations.revokeInvitation(c.var.db, {
+      schoolId: c.var.school.id,
+      invitationId: c.req.valid("param").id,
+      actorId: c.var.user!.id,
+    });
+    return c.body(null, HttpStatusCodes.NO_CONTENT);
+  }
+  catch (err) {
+    return refuseInvitation(c, err) as never;
+  }
 };

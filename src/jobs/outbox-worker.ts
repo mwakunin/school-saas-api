@@ -2,6 +2,7 @@ import type { OutboxOperation } from "@/lib/outbox";
 
 import { pool } from "@/db";
 import { errorLine } from "@/lib/error-summary";
+import { sendInvitation } from "@/lib/invitations";
 import { logger } from "@/lib/logger";
 import { matchOnArrival } from "@/lib/mpesa-matching";
 import { registerSchoolUrls } from "@/lib/mpesa-registration";
@@ -46,6 +47,7 @@ const HANDLERS: Record<OutboxOperation, OutboxHandler> = {
   "sms.send": sendQueuedSms,
   "mpesa.register_urls": registerSchoolUrls,
   "mpesa.match": matchOnArrival,
+  "invitation.send": sendInvitation,
 };
 
 /**

@@ -6,13 +6,20 @@ import type { AppRouteHandler } from "@/lib/types";
 
 import db from "@/db";
 import { academicYears, gradeLevels, memberships, schools, terms, user } from "@/db/schema";
+import { runAsSchool } from "@/db/tenant-transaction";
 import { GRADE_LEVELS, termsForYear } from "@/lib/academic-spine";
 import { isUniqueViolation } from "@/lib/db-errors";
+import * as invitations from "@/lib/invitations";
+import { invitationBody, refuseInvitation } from "@/routes/invitations/invitations.shared";
 
 import type {
   CreateRoute,
   GrantMembershipRoute,
+  InviteStaffRoute,
+  ListInvitationsRoute,
   ListRoute,
+  ResendInvitationRoute,
+  RevokeInvitationRoute,
   SetStatusRoute,
 } from "./superadmin.routes";
 
@@ -164,8 +171,7 @@ export const grantMembership: AppRouteHandler<GrantMembershipRoute> = async (c) 
    * A 422 naming the field, not a 404.
    *
    * The school was found; it is the address that matches nobody, and the
-   * person running this needs to be told to have them sign up first rather
-   * than left wondering which half of the request was wrong.
+   * person running this needs to know which half of the request was wrong.
    */
   if (!person) {
     return c.json(
@@ -175,7 +181,7 @@ export const grantMembership: AppRouteHandler<GrantMembershipRoute> = async (c) 
           issues: [{
             code: "custom" as const,
             path: ["email"],
-            message: "Nobody has signed up with that address yet",
+            message: "Nobody has signed up with that address yet. Send them an invitation instead.",
           }],
           name: "ZodError",
         },
@@ -223,4 +229,74 @@ export const grantMembership: AppRouteHandler<GrantMembershipRoute> = async (c) 
     .returning();
 
   return c.json({ ...reactivated, created: false }, HttpStatusCodes.CREATED);
+};
+
+/*
+ * Invitations, for a school that has nobody inside it yet. These work on one
+ * school at a time, so unlike the rest of this file they run as that school,
+ * under the same policies as its own head.
+ */
+
+async function schoolExists(id: string): Promise<boolean> {
+  const [school] = await db.select({ id: schools.id }).from(schools).where(eq(schools.id, id));
+  return school !== undefined;
+}
+
+export const inviteStaff: AppRouteHandler<InviteStaffRoute> = async (c) => {
+  const { id } = c.req.valid("param");
+  if (!await schoolExists(id))
+    return c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND);
+
+  try {
+    const invited = await runAsSchool(id, tx => invitations.createInvitation(tx, {
+      ...c.req.valid("json"),
+      schoolId: id,
+      actorId: c.var.user!.id,
+    }));
+    return c.json(invitationBody(invited), HttpStatusCodes.CREATED);
+  }
+  catch (err) {
+    return refuseInvitation(c, err) as never;
+  }
+};
+
+export const listInvitations: AppRouteHandler<ListInvitationsRoute> = async (c) => {
+  const { id } = c.req.valid("param");
+  if (!await schoolExists(id))
+    return c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND);
+
+  const rows = await runAsSchool(id, tx => invitations.listInvitations(tx, c.req.valid("query")));
+  return c.json(rows.map(invitationBody), HttpStatusCodes.OK);
+};
+
+export const resendInvitation: AppRouteHandler<ResendInvitationRoute> = async (c) => {
+  const { id, invitationId } = c.req.valid("param");
+
+  try {
+    const sent = await runAsSchool(id, tx => invitations.resendInvitation(tx, {
+      schoolId: id,
+      invitationId,
+      actorId: c.var.user!.id,
+    }));
+    return c.json(invitationBody(sent), HttpStatusCodes.OK);
+  }
+  catch (err) {
+    return refuseInvitation(c, err) as never;
+  }
+};
+
+export const revokeInvitation: AppRouteHandler<RevokeInvitationRoute> = async (c) => {
+  const { id, invitationId } = c.req.valid("param");
+
+  try {
+    await runAsSchool(id, tx => invitations.revokeInvitation(tx, {
+      schoolId: id,
+      invitationId,
+      actorId: c.var.user!.id,
+    }));
+    return c.body(null, HttpStatusCodes.NO_CONTENT);
+  }
+  catch (err) {
+    return refuseInvitation(c, err) as never;
+  }
 };

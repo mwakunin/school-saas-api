@@ -583,7 +583,7 @@ Rules:
 ## 6. Table inventory
 
 ```
-schools, user, memberships
+schools, user, memberships, invitations
 academic_years, terms
 grade_levels, streams, enrollments
 students, guardians, student_guardians
@@ -621,7 +621,17 @@ Worth knowing when adding a route: every tenant router mounts at `/` and registe
 
 **`withTenant` and `withMembership` return early if they have already run**, and that guard is load-bearing rather than tidy. Without it each of those repeated registrations opened *another* top-level transaction on *another* pooled connection: a request to `/memberships`, the ninth router, held nine connections; `/school`, the first, held one. Against a default pool of ten, two concurrent requests to a late route exhausted it and answered `timeout exceeded when trying to connect`. The application was effectively capped at one request in flight. `middlewares/tenant.test.ts` measures this and fails if a request ever holds more than one.
 
-**Membership management is tenant-side too** (`/memberships`). The superadmin plane still grants the FIRST one, because a school that has just been created has no admin to do it — everything after that is the head's. The last active admin cannot be deactivated: a school that locked itself out would need the platform operator to get back in, which is the dependency these routes exist to remove.
+**Membership management is tenant-side too** (`/memberships`). The superadmin plane still brings in the FIRST person, because a school that has just been created has no admin to do it — everything after that is the head's. The last active admin cannot be deactivated: a school that locked itself out would need the platform operator to get back in, which is the dependency these routes exist to remove.
+
+**Staff come in by invitation** (`POST /invitations`, `lib/invitations.ts`). The head names an address, and whoever reads that mailbox sets the account up, so nobody ever handles somebody else's password. `POST /memberships` stays for giving a second role to someone who already has an account. What the rest depends on:
+
+- **The link is derived, never stored**: the invitation's id signed under `BETTER_AUTH_SECRET`. The table, the outbox and the audit log can all be read without finding one that works, and sending an invitation again sends the same link.
+- **Following it proves the address, and nothing before it did.** Anyone can sign up with an address that is not theirs, so accepting on an *unproven* account removes its password, sessions and linked logins and has the owner choose their own (`lib/accounts.ts`). Keeping them would give a stranger the head's role. A proven account keeps its password and only gains the role.
+- **The answer to an invitation never says whether the address has an account.** That is a fact about a person, not about this school.
+- **`POST /invitations/accept` is the one tenant route with no session**, so it is mounted ahead of the tenant routers in `app.ts`. It reads the invitation under the policies of the school it was opened at: a link for one school is a 404 at another.
+- **Staff only.** A guardian needs a link to their child's record, not a role, and has the two ways above.
+
+**A forgotten password is reset by its owner, by email** (`lib/auth.ts`). No head and no operator can do it for them, because one login may belong to several schools. The link opens at the school the person asked from, and only the subdomain is taken from the request: anyone may ask for a link to somebody else's account, so a `Host` header that could choose the domain would deliver the token to whoever sent it. The answer and the time it takes are the same whether or not the address has an account. A reset ends every session and proves the address, on the same terms as an invitation.
 
 ---
 
