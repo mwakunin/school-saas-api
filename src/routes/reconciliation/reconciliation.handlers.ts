@@ -592,12 +592,15 @@ export const configureMpesa: TenantRouteHandler<ConfigureMpesaRoute> = async (c)
   const body = c.req.valid("json");
   const db = c.var.db;
 
+  // Locked, so two first-time setups at once cannot each mint a token and
+  // leave Safaricom holding the one that was overwritten.
   const [existing] = await db
     .select({
       mpesaCallbackToken: schools.mpesaCallbackToken,
     })
     .from(schools)
-    .limit(1);
+    .limit(1)
+    .for("update");
 
   if (!existing) {
     return c.json(
@@ -654,8 +657,15 @@ export const configureMpesa: TenantRouteHandler<ConfigureMpesaRoute> = async (c)
     return c.json(settings, HttpStatusCodes.OK);
 
   /*
-   * Registration is attempted AFTER the credentials are saved, and its failure
-   * does not roll them back.
+   * Registration is attempted AFTER the credentials are committed, and its
+   * failure does not roll them back.
+   *
+   * After the commit, and not merely after the UPDATE: an error status rolls
+   * the request's transaction back, so a 502 returned from in here undid the
+   * very save it reported. Safaricom may also have registered the URL before
+   * the failure — a lost answer looks the same as a refusal — and from then on
+   * it posts real payments to this token, which must therefore already be on
+   * record when it first hears of it.
    *
    * Safaricom's sandbox rejects a re-registration for a shortcode that already
    * has URLs, and production has its own reasons to refuse. Losing a correctly
@@ -663,26 +673,28 @@ export const configureMpesa: TenantRouteHandler<ConfigureMpesaRoute> = async (c)
    * screen impossible to use — the operator would re-enter the same values and
    * see the same error.
    */
-  try {
-    await registerC2bUrls({
-      shortcode: body.shortcode,
-      credentials: credentialsFor({ name: "this school", mpesaCredentials: encrypted }),
-      confirmationUrl: settings.confirmationUrl!,
-      validationUrl: settings.validationUrl!,
-    });
-  }
-  catch (err) {
-    c.var.logger.error({ err }, "Daraja refused C2B URL registration");
+  c.var.afterCommit(async () => {
+    try {
+      await registerC2bUrls({
+        shortcode: body.shortcode,
+        credentials: credentialsFor({ name: "this school", mpesaCredentials: encrypted }),
+        confirmationUrl: settings.confirmationUrl!,
+        validationUrl: settings.validationUrl!,
+      });
+    }
+    catch (err) {
+      c.var.logger.error({ err }, "Daraja refused C2B URL registration");
 
-    return c.json(
-      {
-        message: err instanceof MpesaError
-          ? `Credentials saved, but Safaricom refused the URL registration: ${err.message}`
-          : "Credentials saved, but the URL registration failed",
-      },
-      HttpStatusCodes.BAD_GATEWAY,
-    );
-  }
+      return c.json(
+        {
+          message: err instanceof MpesaError
+            ? `Credentials saved, but Safaricom refused the URL registration: ${err.message}`
+            : "Credentials saved, but the URL registration failed",
+        },
+        HttpStatusCodes.BAD_GATEWAY,
+      );
+    }
+  });
 
   return c.json(settings, HttpStatusCodes.OK);
 };

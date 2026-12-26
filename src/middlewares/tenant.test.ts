@@ -1,9 +1,12 @@
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 
+import type { AppOpenAPI } from "@/lib/types";
+
 import app from "@/app";
 import db, { appPool } from "@/db";
 import { academicYears, memberships, schools, terms } from "@/db/schema";
+import { createTenantRouter, createTestApp } from "@/lib/create-app";
 import {
   addMembership,
   makeSchool,
@@ -13,6 +16,8 @@ import {
   signInAt,
   tenantHeaders,
 } from "@/test/helpers";
+
+import { withTenant } from "./tenant";
 
 /**
  * Tenant resolution end to end, over HTTP.
@@ -323,6 +328,65 @@ describe("tenant middleware", () => {
         .where(eq(academicYears.schoolId, alpha.id));
 
       expect(year.isCurrent).toBe(true);
+    });
+  });
+
+  /**
+   * Work that must wait for the commit: a call to Safaricom or to the SMS
+   * provider cannot be rolled back, so it may only follow something that is
+   * already on record.
+   */
+  describe("work after the commit", () => {
+    /** A one-route app: writes a year, asks for `work`, answers `status`. */
+    function appThat(status: 200 | 409, work: (visible: number) => Response | void) {
+      const router = createTenantRouter();
+      router.use(withTenant);
+      router.post("/after", async (c) => {
+        await c.var.db.insert(academicYears).values({ schoolId: c.var.school.id, year: 2040 });
+        c.var.afterCommit(async (inTenant) => {
+          // The owner connection sees only what was committed; the tenant one
+          // is a new transaction, scoped to the same school.
+          const committed = await db.select().from(academicYears).where(eq(academicYears.year, 2040));
+          const scoped = await inTenant(tx => tx.select().from(academicYears));
+          expect(scoped.every(y => y.schoolId === c.var.school.id)).toBe(true);
+          return work(committed.length);
+        });
+        return c.json({ from: "handler" }, status);
+      });
+      return createTestApp(router as unknown as AppOpenAPI);
+    }
+
+    const send = (target: { request: typeof app.request }) =>
+      target.request("/after", { method: "POST", headers: tenantHeaders("alpha") });
+
+    it("runs once the write is committed, and may replace the answer", async () => {
+      await makeSchool({ subdomain: "alpha" });
+      await makeSchool({ subdomain: "beta" });
+      const seen: number[] = [];
+
+      const res = await send(appThat(200, (visible) => {
+        seen.push(visible);
+        return Response.json({ from: "after" }, { status: 502 });
+      }));
+
+      expect(seen).toEqual([1]);
+      expect(res.status).toBe(502);
+      expect(await res.json()).toEqual({ from: "after" });
+      // A failure out there does not undo what is already on record.
+      expect(await db.select().from(academicYears).where(eq(academicYears.year, 2040))).toHaveLength(1);
+    });
+
+    it("does not run when the request was rolled back", async () => {
+      await makeSchool({ subdomain: "alpha" });
+      const seen: number[] = [];
+
+      const res = await send(appThat(409, (visible) => {
+        seen.push(visible);
+      }));
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ from: "handler" });
+      expect(seen).toEqual([]);
     });
   });
 
