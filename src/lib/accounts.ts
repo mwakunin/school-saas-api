@@ -20,15 +20,16 @@ import { auth } from "./auth";
  * An account already proven keeps its password: someone who works at two
  * schools signs in once.
  *
- * Each step is its own write. One that stops halfway leaves an account with no
- * password, which nobody can sign in to and which running this again finishes.
+ * All of it happens or none does. Of two schools' links opened at once, the
+ * first to prove the address holds the account until it is done; the second
+ * then finds it proven, and leaves the password alone.
  */
 export async function claimAccount(input: {
   email: string;
   name: string;
   password?: string;
 }): Promise<{ userId: string; passwordSet: boolean } | null> {
-  const { internalAdapter, password } = await auth.$context;
+  const { adapter, internalAdapter, password } = await auth.$context;
   const found = await internalAdapter.findUserByEmail(input.email, { includeAccounts: true });
 
   if (found?.user.emailVerified && found.accounts.length > 0)
@@ -38,30 +39,37 @@ export async function claimAccount(input: {
     return null;
 
   const hash = await password.hash(input.password);
+  const now = new Date();
+  const dated = { createdAt: now, updatedAt: now };
 
-  let userId: string;
-  if (found) {
-    userId = found.user.id;
-    await internalAdapter.deleteUserSessions(userId);
-    await internalAdapter.deleteAccounts(userId);
-  }
-  else {
-    const created = await internalAdapter.createUser(
-      { email: input.email, name: input.name, emailVerified: true },
-      { method: "admin" },
-    );
-    userId = created.id;
-  }
+  return adapter.transaction(async (tx) => {
+    let userId: string;
+    if (found) {
+      userId = found.user.id;
+      if (!found.user.emailVerified) {
+        const proved = await tx.updateMany({
+          model: "user",
+          where: [{ field: "id", value: userId }, { field: "emailVerified", value: false }],
+          update: { emailVerified: true, name: input.name, updatedAt: now },
+        });
+        if (proved === 0)
+          return { userId, passwordSet: false };
+      }
+      await tx.deleteMany({ model: "session", where: [{ field: "userId", value: userId }] });
+      await tx.deleteMany({ model: "account", where: [{ field: "userId", value: userId }] });
+    }
+    else {
+      const created = await tx.create({
+        model: "user",
+        data: { email: input.email, name: input.name, emailVerified: true, ...dated },
+      });
+      userId = created.id;
+    }
 
-  await internalAdapter.linkAccount({
-    userId,
-    providerId: "credential",
-    accountId: userId,
-    password: hash,
+    await tx.create({
+      model: "account",
+      data: { userId, providerId: "credential", accountId: userId, password: hash, ...dated },
+    });
+    return { userId, passwordSet: true };
   });
-
-  if (found && !found.user.emailVerified)
-    await internalAdapter.updateUser(userId, { emailVerified: true, name: input.name });
-
-  return { userId, passwordSet: true };
 }
