@@ -33,6 +33,11 @@ const dayParts = new Intl.DateTimeFormat("en-US", {
 });
 
 export function todayInBusinessZone(): string {
+  return businessDay(new Date());
+}
+
+/** The Kenyan calendar day an instant falls on. */
+export function businessDay(at: Date): string {
   // Assembled from typed parts rather than read off a formatted string.
   // `toLocaleDateString("en-CA")` happens to print YYYY-MM-DD, but only while
   // en-CA actually resolves; on a build whose ICU data lacks it the call
@@ -41,10 +46,18 @@ export function todayInBusinessZone(): string {
   // `"2026-09-01" <= "9/1/2026"` is true, so every stay would look already
   // begun and every confirmed booking already finished. Taking the parts by
   // name cannot go wrong that way.
-  const parts = dayParts.formatToParts(new Date());
+  const parts = dayParts.formatToParts(at);
   const value = (type: string) => parts.find(p => p.type === type)?.value ?? "";
 
   return `${value("year")}-${value("month")}-${value("day")}`;
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** A stored day as it is printed: `2026-03-05` is `5 Mar 2026`. */
+export function printedDay(day: string): string {
+  const [year, month, date] = day.split("-").map(Number);
+  return `${date} ${MONTHS[month - 1]} ${year}`;
 }
 
 /**

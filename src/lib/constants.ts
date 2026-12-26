@@ -18,6 +18,11 @@ export const unauthorizedSchema = createMessageObjectSchema(HttpStatusPhrases.UN
 export const forbiddenSchema = createMessageObjectSchema(HttpStatusPhrases.FORBIDDEN);
 export const conflictSchema = createMessageObjectSchema(HttpStatusPhrases.CONFLICT);
 
+/** Documents an answer from `sendPdf` (lib/pdf.ts). */
+export function pdfContent(description: string) {
+  return { content: { "application/pdf": { schema: z.string().openapi({ format: "binary" }) } }, description };
+}
+
 /** Names one act, so a retry of it is not mistaken for a second one (middlewares/idempotency.ts). */
 export const IDEMPOTENCY_HEADER = "idempotency-key";
 

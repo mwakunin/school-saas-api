@@ -889,6 +889,9 @@ describe("assessment", () => {
 
       expect(snapshot.student.admissionNumber).toBe("2026/001");
       expect(snapshot.class.gradeLevelName).toBe("Grade 4");
+      // The heading too, or a school that renames itself reprints old cards
+      // under a name they were never issued under.
+      expect(snapshot.school.name).toBe(ctx.school.name);
 
       const maths = snapshot.learningAreas.find(
         (a: { name: string }) => a.name === "Mathematics",
@@ -1278,6 +1281,7 @@ describe("assessment", () => {
 
       // Derived from the grade's sequence, never passed in (§5.2).
       expect(certificate.milestone).toBe("grade_9");
+      expect(certificate.snapshot.school.name).toBe(ctx.school.name);
       expect(certificate.verificationQrSvg).toContain("<svg");
 
       const verified = await (await app.request(`/verify/${certificate.verificationCode}`)).json();

@@ -384,7 +384,7 @@ export async function makeStream(
 // Students and fees
 // ---------------------------------------------------------------------------
 
-type SeededSchool = Awaited<ReturnType<typeof makeSchool>>;
+export type SeededSchool = Awaited<ReturnType<typeof makeSchool>>;
 
 /** A student on the register, optionally placed in a class. */
 export async function makeStudent(

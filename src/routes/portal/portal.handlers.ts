@@ -24,11 +24,15 @@ import {
 } from "@/db/schema";
 import { recordAudit } from "@/lib/audit";
 import { balancesFor } from "@/lib/balances";
+import { sendPdf } from "@/lib/pdf";
 import { normalizeKenyanPhone } from "@/lib/phone";
+import { receiptDocument, reportCardDocument } from "@/lib/printed-documents";
 import { verificationUrlFor } from "@/lib/verification";
 
 import type {
   ChildFeesRoute,
+  ChildReceiptRoute,
+  ChildReportCardPdfRoute,
   ChildReportCardsRoute,
   ChildResultsRoute,
   ClaimRoute,
@@ -439,4 +443,46 @@ export const childFees: TenantRouteHandler<ChildFeesRoute> = async (c) => {
       reversedAt: p.reversedAt?.toISOString() ?? null,
     })),
   }, HttpStatusCodes.OK);
+};
+
+export const childReportCardPdf: TenantRouteHandler<ChildReportCardPdfRoute> = async (c) => {
+  const { id, reportCardId } = c.req.valid("param");
+  const db = c.var.db;
+  const child = await requireOwnChild(db, c.var.user!.id, id);
+
+  // Theirs, and released: anything else is not a document this family has.
+  const [found] = child
+    ? await db
+        .select({ card: reportCards })
+        .from(reportCards)
+        .innerJoin(enrollments, eq(reportCards.enrollmentId, enrollments.id))
+        .where(and(
+          eq(reportCards.id, reportCardId),
+          eq(enrollments.studentId, id),
+          isNotNull(reportCards.releasedAt),
+        ))
+    : [];
+
+  if (!found)
+    return c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND);
+
+  return sendPdf(c, await reportCardDocument(db, found.card));
+};
+
+export const childReceipt: TenantRouteHandler<ChildReceiptRoute> = async (c) => {
+  const { id, paymentId } = c.req.valid("param");
+  const db = c.var.db;
+  const child = await requireOwnChild(db, c.var.user!.id, id);
+
+  const [payment] = child
+    ? await db
+        .select()
+        .from(payments)
+        .where(and(eq(payments.id, paymentId), eq(payments.studentId, id)))
+    : [];
+
+  if (!payment)
+    return c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND);
+
+  return sendPdf(c, await receiptDocument(db, payment));
 };

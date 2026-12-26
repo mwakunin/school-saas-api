@@ -1,0 +1,259 @@
+import type { Content } from "pdfmake/interfaces";
+
+import { eq } from "drizzle-orm";
+import { beforeEach, describe, expect, it } from "vitest";
+
+import type { AppDb } from "@/db";
+import type { SeededSchool } from "@/test/helpers";
+
+import app from "@/app";
+import db from "@/db";
+import { enrollments, payments, reportCards, transitionCertificates } from "@/db/schema";
+import { runAsSchool } from "@/db/tenant-transaction";
+import {
+  makeAllocation,
+  makeInvoice,
+  makePayment,
+  makeSchool,
+  makeStream,
+  makeStudent,
+  resetDb,
+  signInAt,
+  tenantHeaders,
+} from "@/test/helpers";
+
+import type { CertificateSnapshot, ReportCardSnapshot } from "./assessment";
+import type { PrintedDocument } from "./pdf";
+
+import { printedDay, todayInBusinessZone } from "./dates";
+import { certificateDocument, receiptDocument, reportCardDocument } from "./printed-documents";
+
+/** Every string on the page, in order. */
+function textOf(node: unknown): string[] {
+  if (typeof node === "string")
+    return [node];
+  if (Array.isArray(node))
+    return node.flatMap(textOf);
+  if (node === null || typeof node !== "object")
+    return [];
+  const { text, stack, columns, table } = node as { text?: unknown; stack?: unknown; columns?: unknown; table?: { body: unknown } };
+  return [text, stack, columns, table?.body].flatMap(textOf);
+}
+/** On the connection a request has, which sees one school. */
+function draw<T extends { schoolId: string }>(document: (db: AppDb, row: T) => Promise<PrintedDocument>, row: T) {
+  return runAsSchool(row.schoolId, tx => document(tx, row));
+}
+const page = ({ definition }: PrintedDocument) => textOf(definition.content);
+const footer = ({ definition }: PrintedDocument) => (definition.footer as (page: number, of: number) => Content)(1, 2);
+
+const heading = { name: "St Mary's Primary", county: "Nakuru", postalAddress: "P.O. Box 120-20100", phone: "+254712345678" };
+
+const cardSnapshot: ReportCardSnapshot = {
+  school: heading,
+  student: { id: "", admissionNumber: "2026/118", name: "Wanjirũ Ng'ang'a" },
+  class: { streamId: "", streamName: "Blue", gradeLevelName: "Grade 4" },
+  term: { id: "", number: 1, startsOn: "2026-01-06", endsOn: "2026-04-03" },
+  showsPositions: true,
+  levelReduction: "mode_ties_low",
+  learningAreas: [
+    {
+      name: "Mathematics",
+      sequence: 1,
+      meanScore: 72.5,
+      overallLevel: "meeting",
+      streamPosition: 3,
+      gradePosition: 5,
+      outOf: 28,
+      competencies: [{ title: "Fractions", code: "1.2", level: "exceeding" }, { title: "Length", code: null, level: "below_expectation" }],
+    },
+    { name: "Music", sequence: 2, meanScore: null, overallLevel: null, streamPosition: null, gradePosition: null, outOf: null, competencies: [] },
+  ],
+  finalisedAt: "2026-04-03T09:00:00Z",
+};
+
+async function setup() {
+  const school = await makeSchool({ subdomain: "alpha", name: "Renamed Academy" });
+  const blue = await makeStream(school, 6, "Blue");
+  const student = await makeStudent(school, "2026/118", { streamId: blue.id });
+  const [placement] = await db.select().from(enrollments).where(eq(enrollments.studentId, student.id));
+  return { school, student, placement };
+}
+
+async function makeCard(ctx: Awaited<ReturnType<typeof setup>>, overrides: Partial<ReportCardSnapshot> = {}) {
+  const [card] = await db.insert(reportCards).values({
+    schoolId: ctx.school.id,
+    enrollmentId: ctx.placement.id,
+    termId: ctx.school.terms[0].id,
+    snapshot: { ...cardSnapshot, ...overrides },
+    classTeacherComment: "A strong term.",
+    attendancePresent: 58,
+    attendanceTotal: 62,
+    finalisedAt: new Date(),
+    verificationCode: "abcdefghijklmnopqrstuvwxyzA",
+  }).returning();
+  return card;
+}
+
+async function makeCertificate(ctx: Awaited<ReturnType<typeof setup>>) {
+  const snapshot: CertificateSnapshot = {
+    school: heading,
+    milestone: "grade_6",
+    student: { name: "Wanjirũ Ng'ang'a", admissionNumber: "2026/118", upiNumber: null, dateOfBirth: "2014-03-05" },
+    completed: { gradeLevelName: "Grade 6", streamName: "Blue", termNumber: 3 },
+    levelReduction: "lowest",
+    learningAreas: [{ name: "Mathematics", sequence: 1, meanScore: 61, overallLevel: "approaching" }],
+    headComment: "We wish her well.",
+    issuedAt: "2026-11-01T09:00:00Z",
+  };
+  const [certificate] = await db.insert(transitionCertificates).values({
+    schoolId: ctx.school.id,
+    enrollmentId: ctx.placement.id,
+    termId: ctx.school.terms[2].id,
+    milestone: "grade_6",
+    snapshot,
+    verificationCode: "zyxwvutsrqponmlkjihgfedcbaZ",
+    // Already the 2nd in Kenya.
+    issuedAt: new Date("2026-11-01T22:00:00Z"),
+  }).returning();
+  return certificate;
+}
+
+describe("printed documents", () => {
+  beforeEach(async () => {
+    await resetDb();
+  });
+
+  describe("a report card", () => {
+    it("prints what was frozen, not what the school is called today", async () => {
+      const card = await makeCard(await setup());
+      const doc = await draw(reportCardDocument, card);
+
+      expect(page(doc)).toEqual([
+        "St Mary's Primary",
+        "P.O. Box 120-20100 · Nakuru · +254712345678",
+        "Report card",
+        "Term 1, 2026",
+        ...["Name", "Wanjirũ Ng'ang'a", "Admission number", "2026/118", "Class", "Grade 4 Blue", "Attendance", "58 of 62 days"],
+        ...["Learning area", "Mean score", "Level", "Position in class", "In grade"],
+        ...["Mathematics", "72.5", "Meeting expectation", "3 of 28", "5"],
+        ...["Music", "–", "–", "–", "–"],
+        ...["Mathematics", "Level", "1.2 Fractions", "Exceeding expectation", "Length", "Below expectation"],
+        "The level for a learning area is the one reached most often in its sub-strands. A tie takes the lower level.",
+        ...["Class teacher's comment", "A strong term."],
+        ...["Class teacher", "Head teacher"],
+      ]);
+      expect(doc.fileName).toBe("report-card-2026/118-Term 1, 2026");
+    });
+
+    it("says nothing about positions at a school that does not rank", async () => {
+      const card = await makeCard(await setup(), { showsPositions: false });
+      const text = page(await draw(reportCardDocument, card));
+      expect(text).not.toContain("Position in class");
+      expect(text).not.toContain("3 of 28");
+    });
+
+    it("carries the code that proves it, on every page", async () => {
+      const card = await makeCard(await setup());
+      const url = "/verify/abcdefghijklmnopqrstuvwxyzA";
+      expect(footer(await draw(reportCardDocument, card))).toMatchObject({
+        columns: [{ qr: expect.stringContaining(url) }, { stack: [{}, { text: expect.stringContaining(url) }] }, { text: "Page 1 of 2" }],
+      });
+    });
+
+    it("finalised before the heading was kept, prints the school as it is", async () => {
+      const card = await makeCard(await setup(), { school: undefined });
+      expect(page(await draw(reportCardDocument, card))[0]).toBe("Renamed Academy");
+    });
+  });
+
+  it("prints a certificate from its snapshot", async () => {
+    const certificate = await makeCertificate(await setup());
+    const text = page(await draw(certificateDocument, certificate));
+
+    expect(text[0]).toBe("St Mary's Primary");
+    expect(text).toContain("This is to certify that Wanjirũ Ng'ang'a has completed Grade 6 and moves on to junior school.");
+    expect(text).toEqual(expect.arrayContaining(["5 Mar 2014", "2 Nov 2026", "Approaching expectation", "We wish her well."]));
+    expect(text).not.toContain("UPI number");
+  });
+
+  describe("a receipt", () => {
+    async function paid(school: SeededSchool, student: { id: string }) {
+      const invoices = [
+        await makeInvoice(school, student, { termIndex: 0, totalCents: 1_000_000 }),
+        await makeInvoice(school, student, { termIndex: 1, totalCents: 1_000_000 }),
+      ];
+      const payment = await makePayment(school, student, { amountCents: 1_500_000, receivedAt: new Date("2026-02-03T22:00:00Z") });
+      return { invoices, payment };
+    }
+
+    it("shows the terms it went towards, what is left over, and the balance today", async () => {
+      const { school, student } = await setup();
+      const { invoices, payment } = await paid(school, student);
+      await makeAllocation(school, payment, invoices[1], { amountCents: 200_000 });
+      await makeAllocation(school, payment, invoices[0], { amountCents: 1_000_000 });
+      await makeAllocation(school, payment, invoices[1], { amountCents: 100_000, reversedAt: new Date() });
+
+      const doc = await draw(receiptDocument, payment);
+
+      expect(page(doc).slice(1)).toEqual([
+        "",
+        "Receipt",
+        // 10 pm UTC on the 3rd.
+        "4 Feb 2026",
+        ...["For", expect.any(String), "Admission number", "2026/118", "Amount", "KES 15,000", "Paid by", "Cash"],
+        ...["Paid towards", "Amount"],
+        ...["Fees for term 1, 2026", "KES 10,000"],
+        ...["Fees for term 2, 2026", "KES 2,000"],
+        ...["Kept on the account for later fees", "KES 3,000"],
+        `Balance on ${printedDay(todayInBusinessZone())}: KES 5,000`,
+      ]);
+      expect(doc.definition.watermark).toBeUndefined();
+    });
+
+    it("says so when the family is in credit", async () => {
+      const { school, student } = await setup();
+      const payment = await makePayment(school, student, { amountCents: 100_000 });
+      expect(page(await draw(receiptDocument, payment)).at(-1)).toMatch(/^Credit on .*: KES 1,000$/);
+    });
+
+    it("prints REVERSED across one that no longer counts", async () => {
+      const { school, student } = await setup();
+      const { payment } = await paid(school, student);
+      const [reversed] = await db.update(payments)
+        .set({ reversedAt: new Date("2026-02-10T09:00:00Z"), reversalReason: "Cheque bounced" })
+        .where(eq(payments.id, payment.id))
+        .returning();
+
+      const doc = await draw(receiptDocument, reversed);
+
+      expect(doc.definition.watermark).toMatchObject({ text: "REVERSED" });
+      expect(page(doc)).toContain("This payment was reversed on 10 Feb 2026 and no longer counts. Cheque bounced");
+      expect(page(doc)).not.toContain("Paid towards");
+    });
+  });
+
+  it("opens for the staff whose work it is, at their own school", async () => {
+    const ctx = await setup();
+    const elsewhere = await makeSchool({ subdomain: "beta" });
+    const paths = {
+      card: `/report-cards/${(await makeCard(ctx)).id}/pdf`,
+      certificate: `/transition-certificates/${(await makeCertificate(ctx)).id}/pdf`,
+      receipt: `/payments/${(await makePayment(ctx.school, ctx.student, { amountCents: 100_000 })).id}/receipt`,
+    };
+    const bursar = await signInAt(ctx.school.id, "bursar");
+    const teacher = await signInAt(ctx.school.id, "teacher");
+    const outsider = await signInAt(elsewhere.id, "admin");
+    const open = (path: string, person = bursar, subdomain = "alpha") => app.request(path, { headers: tenantHeaders(subdomain, person) });
+
+    for (const path of Object.values(paths)) {
+      const res = await open(path);
+      expect(res.status, path).toBe(200);
+      expect(res.headers.get("content-type")).toBe("application/pdf");
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("content-disposition")).toMatch(/^inline; filename="[a-z]+-[\w-]+\.pdf"$/i);
+      expect((await res.text()).slice(0, 5)).toBe("%PDF-");
+      expect((await open(path, outsider, "beta")).status, path).toBe(404);
+    }
+    expect((await open(paths.receipt, teacher)).status).toBe(403);
+  });
+});

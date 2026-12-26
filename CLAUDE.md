@@ -40,6 +40,7 @@ Sold to many schools. Each school is a tenant.
 | SMS | Africa's Talking |
 | Rate limiting | `rate-limiter-flexible` backed by Redis |
 | Images / files | ImageKit |
+| PDFs | pdfmake |
 | Payments | Safaricom Daraja (M-Pesa C2B), per-tenant shortcode |
 | Local dev | Docker Postgres (separate dev and test databases) + Redis |
 | Runtime | Node 26, pnpm |
@@ -607,6 +608,8 @@ Three more, all now **built**:
 - **`transition_certificates`** — the two points a CBE learner moves on, Grade 6 → junior and Grade 9 → senior. Derived from `sequence`, never stored as a flag. Frozen at issue like a report card (rule 7), one per child per milestone; a reissue is a reprint, never a second document saying something different.
 
 **Documents verify themselves.** Report cards, fee receipts and transition certificates carry a 160-bit code and a QR (`lib/verification.ts`), and `GET /verify/{code}` is public and unauthenticated — the person handed a report card at admission has no account here and should not need one. It shows no more than the paper does, and there is no parameter that could widen a result set, so its reach is exactly the documents a caller already holds. A reversed receipt answers `withdrawn` rather than merely "authentic": the paper is real, the money is not on the account, and that is usually why somebody is checking. This is nearly free because the content is already frozen — the snapshots exist for rule 7, and all that was missing was a code and somewhere to check it.
+
+**Printing them is `lib/printed-documents.ts`**, for staff and for the portal alike, on one shared page (`lib/printed-page.ts`). Report cards and certificates are drawn from the snapshot, which holds the school's name and address too, so a school that renames itself does not reprint old cards under a name they were never issued under. A receipt has no snapshot, so the two things on it that move, the terms it went towards and the balance, are printed with the date. The PDF is made on request and not stored. A page may name no URL and no file but the fonts (`lib/pdf.ts`), so nothing somebody typed can make the server fetch an address.
 
 **The parent portal** (`/portal/*`) is built. A guardian sees their own children, their balances, their released report cards and their results — and, however they ask, nobody else's.
 

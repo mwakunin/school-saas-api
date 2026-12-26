@@ -26,6 +26,8 @@ import {
 } from "@/lib/balances";
 import { isForeignKeyViolation, isUniqueViolation } from "@/lib/db-errors";
 import { releaseReversedTransaction } from "@/lib/mpesa-matching";
+import { sendPdf } from "@/lib/pdf";
+import { receiptDocument } from "@/lib/printed-documents";
 import { mintVerificationCode } from "@/lib/verification";
 
 import type {
@@ -34,6 +36,7 @@ import type {
   CreateStructureRoute,
   GenerateRoute,
   GetInvoiceRoute,
+  GetReceiptRoute,
   ListBalancesRoute,
   ListClassBalancesRoute,
   ListInvoiceAllocationsRoute,
@@ -923,6 +926,18 @@ export const listPayments: TenantRouteHandler<ListPaymentsRoute> = async (c) => 
     .offset(query.offset);
 
   return c.json({ payments: rows, total }, HttpStatusCodes.OK);
+};
+
+export const getReceipt: TenantRouteHandler<GetReceiptRoute> = async (c) => {
+  const [payment] = await c.var.db
+    .select()
+    .from(payments)
+    .where(eq(payments.id, c.req.valid("param").id));
+
+  if (!payment)
+    return c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND);
+
+  return sendPdf(c, await receiptDocument(c.var.db, payment));
 };
 
 export const reversePayment: TenantRouteHandler<ReversePaymentRoute> = async (c) => {
