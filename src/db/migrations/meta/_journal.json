@@ -141,6 +141,13 @@
       "when": 1798291265767,
       "tag": "0019_drop_account_issuer",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1798294674794,
+      "tag": "0020_audit_money_changes",
+      "breakpoints": true
     }
   ]
 }

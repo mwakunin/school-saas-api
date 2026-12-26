@@ -84,6 +84,38 @@ async function structureDetail(db: AppDb, structureId: string) {
   };
 }
 
+/** The parts of a fee item worth keeping once it has been changed or removed. */
+type FeeItemFacts = Pick<typeof feeItems.$inferSelect, "id" | "name" | "amountCents" | "isOptional">;
+
+/** With its id: two fees may share a name and an amount. */
+function feeFacts({ id, name, amountCents, isOptional }: FeeItemFacts): FeeItemFacts {
+  return { id, name, amountCents, isOptional };
+}
+
+/**
+ * Records a change to what the school charges.
+ *
+ * Fee items really are edited and deleted (CLAUDE.md §5.7: they are templates,
+ * not records), so the entry is the only thing that still says what a fee was
+ * before somebody lowered it the evening before a term was billed.
+ */
+async function recordFeeChange(
+  db: AppDb,
+  by: { schoolId: string; actorId: string },
+  structureId: string,
+  summary: string,
+  detail: Record<string, unknown>,
+) {
+  await recordAudit(db, {
+    ...by,
+    action: "fees.changed",
+    entityType: "fee_structure",
+    entityId: structureId,
+    summary,
+    detail,
+  });
+}
+
 async function invoiceDetail(db: AppDb, invoiceId: string) {
   const [detail] = await invoiceDetailsFor(db, [invoiceId]);
   return detail ?? null;
@@ -175,13 +207,27 @@ export const createStructure: TenantRouteHandler<CreateStructureRoute> = async (
         })
         .returning();
 
-      await tx.insert(feeItems).values(body.items.map(item => ({
+      const items = await tx.insert(feeItems).values(body.items.map(item => ({
         schoolId,
         feeStructureId: structure.id,
         name: item.name,
         amountCents: item.amountCents,
         isOptional: item.isOptional,
-      })));
+      }))).returning();
+
+      await recordFeeChange(
+        tx,
+        { schoolId: c.var.school.id, actorId: c.var.user!.id },
+        structure.id,
+        `Set ${body.boardingStatus} fees of ${body.items.length} items`,
+        {
+          change: "created",
+          termId: body.termId,
+          gradeLevelId: body.gradeLevelId,
+          boardingStatus: body.boardingStatus,
+          items: items.map(feeFacts),
+        },
+      );
 
       return structure.id;
     });
@@ -210,14 +256,15 @@ export const addItem: TenantRouteHandler<AddItemRoute> = async (c) => {
   const body = c.req.valid("json");
   const db = c.var.db;
 
+  let added: typeof feeItems.$inferSelect;
   try {
-    await db.insert(feeItems).values({
+    [added] = await db.insert(feeItems).values({
       schoolId: c.var.school.id,
       feeStructureId: id,
       name: body.name,
       amountCents: body.amountCents,
       isOptional: body.isOptional,
-    });
+    }).returning();
   }
   catch (err) {
     if (isForeignKeyViolation(err)) {
@@ -229,6 +276,14 @@ export const addItem: TenantRouteHandler<AddItemRoute> = async (c) => {
     throw err;
   }
 
+  await recordFeeChange(
+    db,
+    { schoolId: c.var.school.id, actorId: c.var.user!.id },
+    id,
+    `Added the fee ${body.name} at ${body.amountCents} cents`,
+    { change: "added", after: feeFacts(added) },
+  );
+
   return c.json((await structureDetail(db, id))!, HttpStatusCodes.CREATED);
 };
 
@@ -237,13 +292,14 @@ export const updateItem: TenantRouteHandler<UpdateItemRoute> = async (c) => {
   const body = c.req.valid("json");
   const db = c.var.db;
 
-  const [updated] = await db
-    .update(feeItems)
-    .set(body)
+  // Locked, so the figure recorded as the old one is the one this replaces.
+  const [before] = await db
+    .select()
+    .from(feeItems)
     .where(eq(feeItems.id, id))
-    .returning({ feeStructureId: feeItems.feeStructureId });
+    .for("update");
 
-  if (!updated) {
+  if (!before) {
     return c.json(
       { message: HttpStatusPhrases.NOT_FOUND },
       HttpStatusCodes.NOT_FOUND,
@@ -252,7 +308,21 @@ export const updateItem: TenantRouteHandler<UpdateItemRoute> = async (c) => {
 
   // Deliberately does not touch invoices already generated: their lines are
   // copies, so a mid-year rise leaves last term's bills as printed.
-  return c.json((await structureDetail(db, updated.feeStructureId))!, HttpStatusCodes.OK);
+  const [after] = await db
+    .update(feeItems)
+    .set(body)
+    .where(eq(feeItems.id, id))
+    .returning();
+
+  await recordFeeChange(
+    db,
+    { schoolId: c.var.school.id, actorId: c.var.user!.id },
+    before.feeStructureId,
+    `Changed the fee ${before.name} from ${before.amountCents} to ${after.amountCents} cents`,
+    { change: "updated", before: feeFacts(before), after: feeFacts(after) },
+  );
+
+  return c.json((await structureDetail(db, before.feeStructureId))!, HttpStatusCodes.OK);
 };
 
 export const removeItem: TenantRouteHandler<RemoveItemRoute> = async (c) => {
@@ -262,7 +332,7 @@ export const removeItem: TenantRouteHandler<RemoveItemRoute> = async (c) => {
   const [removed] = await db
     .delete(feeItems)
     .where(eq(feeItems.id, id))
-    .returning({ feeStructureId: feeItems.feeStructureId });
+    .returning();
 
   if (!removed) {
     return c.json(
@@ -270,6 +340,14 @@ export const removeItem: TenantRouteHandler<RemoveItemRoute> = async (c) => {
       HttpStatusCodes.NOT_FOUND,
     );
   }
+
+  await recordFeeChange(
+    db,
+    { schoolId: c.var.school.id, actorId: c.var.user!.id },
+    removed.feeStructureId,
+    `Removed the fee ${removed.name} of ${removed.amountCents} cents`,
+    { change: "removed", before: feeFacts(removed) },
+  );
 
   return c.json((await structureDetail(db, removed.feeStructureId))!, HttpStatusCodes.OK);
 };
@@ -285,10 +363,15 @@ export const generate: TenantRouteHandler<GenerateRoute> = async (c) => {
 
   // Invisible under RLS if it belongs to another school, so this doubles as
   // the tenant check.
-  const [term] = await db
+  const findTerm = db
     .select({ id: terms.id })
     .from(terms)
     .where(eq(terms.id, body.termId));
+
+  // One run per term at a time: the second waits here, then finds the first
+  // one's invoices and skips them. It does not hold up anything that only
+  // points at the term.
+  const [term] = body.dryRun ? await findTerm : await findTerm.for("no key update");
 
   if (!term) {
     return c.json(
@@ -470,6 +553,23 @@ export const generate: TenantRouteHandler<GenerateRoute> = async (c) => {
 
       if (allLines.length > 0)
         await tx.insert(invoiceLines).values(allLines);
+
+      // One entry for the run, not one per child: it was one decision.
+      await recordAudit(tx, {
+        schoolId,
+        actorId: c.var.user!.id,
+        action: "invoices.generated",
+        entityType: "term",
+        entityId: body.termId,
+        summary: `Invoiced ${toBill.length} pupils for ${totalBilledCents} cents`,
+        detail: {
+          created: toBill.length,
+          totalBilledCents,
+          skippedExisting,
+          unbillable: unbillable.length,
+          issuedOn: body.issuedOn,
+        },
+      });
     });
   }
 
@@ -587,10 +687,17 @@ export const addLine: TenantRouteHandler<AddLineRoute> = async (c) => {
   const body = c.req.valid("json");
   const db = c.var.db;
 
+  // Locked, so two lines added at once each record the total they really
+  // changed, and neither lands on an invoice being voided.
   const [invoice] = await db
-    .select({ voidedAt: invoices.voidedAt })
+    .select({
+      voidedAt: invoices.voidedAt,
+      studentId: invoices.studentId,
+      totalCents: invoices.totalCents,
+    })
     .from(invoices)
-    .where(eq(invoices.id, id));
+    .where(eq(invoices.id, id))
+    .for("update");
 
   if (!invoice) {
     return c.json(
@@ -616,7 +723,25 @@ export const addLine: TenantRouteHandler<AddLineRoute> = async (c) => {
 
     // In the same transaction, so the stored total and the lines can never be
     // seen disagreeing.
-    await recomputeInvoiceTotal(tx, id);
+    const totalAfterCents = await recomputeInvoiceTotal(tx, id);
+
+    await recordAudit(tx, {
+      schoolId: c.var.school.id,
+      actorId: c.var.user!.id,
+      action: "invoice.adjusted",
+      entityType: "invoice",
+      entityId: id,
+      summary: body.amountCents < 0
+        ? `Took ${-body.amountCents} cents off an invoice: ${body.description}`
+        : `Added ${body.amountCents} cents to an invoice: ${body.description}`,
+      detail: {
+        studentId: invoice.studentId,
+        description: body.description,
+        amountCents: body.amountCents,
+        totalBeforeCents: invoice.totalCents,
+        totalAfterCents,
+      },
+    });
   });
 
   return c.json((await invoiceDetail(db, id))!, HttpStatusCodes.CREATED);

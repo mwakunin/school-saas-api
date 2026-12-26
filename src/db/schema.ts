@@ -1507,13 +1507,17 @@ export const auditLog = pgTable("audit_log", {
     | "assessment.published"
     | "assessment.unpublished"
     | "certificate.issued"
+    | "fees.changed"
     | "guardian.linked"
+    | "invoice.adjusted"
     | "invoice.voided"
+    | "invoices.generated"
     | "marks.saved"
     | "membership.granted"
     | "membership.revoked"
     | "mpesa.allocated"
     | "mpesa.rejected"
+    | "mpesa.settings_changed"
     | "payment.recorded"
     | "payment.reversed"
     | "report_card.finalised"
@@ -1540,13 +1544,17 @@ export const auditLog = pgTable("audit_log", {
     "assessment.published",
     "assessment.unpublished",
     "certificate.issued",
+    "fees.changed",
     "guardian.linked",
+    "invoice.adjusted",
     "invoice.voided",
+    "invoices.generated",
     "marks.saved",
     "membership.granted",
     "membership.revoked",
     "mpesa.allocated",
     "mpesa.rejected",
+    "mpesa.settings_changed",
     "payment.recorded",
     "payment.reversed",
     "report_card.finalised",
