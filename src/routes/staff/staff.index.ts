@@ -10,6 +10,7 @@ router.use(withTenant);
 router.use(withMembership);
 
 router
+  .openapi(routes.me, handlers.me)
   .openapi(routes.listStaff, handlers.listStaff)
   .openapi(routes.grantStaff, handlers.grantStaff)
   .openapi(routes.updateStaff, handlers.updateStaff)

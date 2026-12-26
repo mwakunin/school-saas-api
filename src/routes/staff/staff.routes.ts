@@ -15,6 +15,7 @@ import {
 import {
   grantStaffSchema,
   listStaffQuerySchema,
+  meSchema,
   staffMemberSchema,
   updateStaffSchema,
 } from "./staff.schemas";
@@ -29,12 +30,28 @@ import {
  */
 const tags = ["Staff"];
 const adminOnly = requireMembershipRole("admin");
+const anyMember = requireMembershipRole("admin", "bursar", "teacher", "guardian");
 
 const errorResponses = {
   [HttpStatusCodes.UNAUTHORIZED]: jsonContent(unauthorizedSchema, "Not signed in"),
   [HttpStatusCodes.FORBIDDEN]: jsonContent(forbiddenSchema, "Not an admin here"),
   [HttpStatusCodes.NOT_FOUND]: jsonContent(notFoundSchema, "No school at this address"),
 };
+
+export const me = createRoute({
+  tags,
+  method: "get",
+  path: "/me",
+  summary: "Who is signed in, and what they are at this school",
+  description:
+    "What a page needs before it can draw itself: the school's name, and which "
+    + "screens this person has.",
+  middleware: [anyMember],
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(meSchema, "The signed-in person"),
+    ...errorResponses,
+  },
+});
 
 export const listStaff = createRoute({
   tags,
@@ -169,6 +186,7 @@ export const revokeInvitation = createRoute({
   },
 });
 
+export type MeRoute = typeof me;
 export type ListStaffRoute = typeof listStaff;
 export type GrantStaffRoute = typeof grantStaff;
 export type UpdateStaffRoute = typeof updateStaff;

@@ -30,6 +30,7 @@ import {
   paymentSchema,
   recordPaymentSchema,
   reversePaymentSchema,
+  studentAccountSchema,
   studentBalanceSchema,
   updateFeeItemSchema,
   voidInvoiceSchema,
@@ -405,6 +406,24 @@ export const listBalances = createRoute({
   },
 });
 
+export const studentAccount = createRoute({
+  tags,
+  method: "get",
+  path: "/students/{id}/account",
+  summary: "One pupil's account",
+  description:
+    "Everything the office needs with a parent at the counter: the balance, "
+    + "the bill for each term and what is left on it, the payments and which "
+    + "terms they went to, and who to call. The figures come from the same "
+    + "rules as every other balance.",
+  middleware: [money],
+  request: { params: IdUUIDParamsSchema },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(studentAccountSchema, "The account"),
+    ...errorResponses,
+  },
+});
+
 export const listClassBalances = createRoute({
   tags,
   method: "get",
@@ -441,6 +460,7 @@ export const listClassBalances = createRoute({
   },
 });
 
+export type StudentAccountRoute = typeof studentAccount;
 export type ListClassBalancesRoute = typeof listClassBalances;
 export type ListStructuresRoute = typeof listStructures;
 export type CreateStructureRoute = typeof createStructure;

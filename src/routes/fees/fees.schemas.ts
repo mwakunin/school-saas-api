@@ -186,6 +186,69 @@ export const listPaymentsQuerySchema = z.object({
   offset: z.coerce.number().int().min(0).default(0),
 });
 
+// --- One pupil's account ---
+
+export const studentAccountSchema = toZodV4SchemaTyped(
+  z.object({
+    student: z.object({
+      id: z.uuid(),
+      admissionNumber: z.string(),
+      name: z.string(),
+      status: z.enum(["active", "transferred_out", "graduated", "withdrawn", "deceased"]),
+      /** Null when they are in no class: not placed yet, or gone. */
+      gradeLevelName: z.string().nullable(),
+      streamName: z.string().nullable(),
+    }),
+    /** Who gets the bills, main contact first. */
+    contacts: z.array(z.object({
+      name: z.string(),
+      relationship: z.string().nullable(),
+      phone: z.string(),
+    })),
+    billedCents: z.number().int(),
+    paidCents: z.number().int(),
+    /** Positive = owed to the school. Negative = in credit. */
+    balanceCents: z.number().int(),
+    /** Oldest term first, voided ones included. */
+    invoices: z.array(z.object({
+      id: z.uuid(),
+      year: z.number().int(),
+      termNumber: z.number().int(),
+      issuedOn: z.string(),
+      dueOn: z.string().nullable(),
+      voidedAt: z.string().nullable(),
+      totalCents: z.number().int(),
+      paidCents: z.number().int(),
+      outstandingCents: z.number().int(),
+      lines: z.array(z.object({
+        id: z.uuid(),
+        description: z.string(),
+        amountCents: z.number().int(),
+      })),
+    })),
+    /** Newest first, reversed ones included. */
+    payments: z.array(z.object({
+      id: z.uuid(),
+      method: z.enum(["mpesa", "bank", "cash", "cheque"]),
+      amountCents: z.number().int(),
+      reference: z.string().nullable(),
+      receivedAt: z.string(),
+      reversedAt: z.string().nullable(),
+      reversalReason: z.string().nullable(),
+      /** What has not been put to a term. Zero once the payment is reversed. */
+      unallocatedCents: z.number().int(),
+      /** Only those that stand. */
+      allocations: z.array(z.object({
+        id: z.uuid(),
+        invoiceId: z.uuid(),
+        year: z.number().int(),
+        termNumber: z.number().int(),
+        amountCents: z.number().int(),
+      })),
+    })),
+  }),
+);
+
 // --- Allocations ---
 
 export const allocationSchema = toZodV4SchemaTyped(rawAllocation);

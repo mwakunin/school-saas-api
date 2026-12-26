@@ -6,19 +6,24 @@ import type { AppDb } from "@/db";
 import type { TenantRouteHandler } from "@/lib/types";
 
 import {
+  academicYears,
   allocations,
   enrollments,
   feeItems,
   feeStructures,
+  gradeLevels,
+  guardians,
   invoiceLines,
   invoices,
   payments,
   streams,
+  studentGuardians,
   students,
   terms,
 } from "@/db/schema";
 import { recordAudit } from "@/lib/audit";
 import {
+  balanceFor,
   balancesFor,
   invoiceBalancesFor,
   outstandingByClass,
@@ -46,6 +51,7 @@ import type {
   RecordPaymentRoute,
   RemoveItemRoute,
   ReversePaymentRoute,
+  StudentAccountRoute,
   UpdateItemRoute,
   VoidInvoiceRoute,
 } from "./fees.routes";
@@ -1104,6 +1110,126 @@ export const listBalances: TenantRouteHandler<ListBalancesRoute> = async (c) => 
     totalOutstandingCents: rows
       .filter(r => r.balanceCents > 0)
       .reduce((sum, r) => sum + r.balanceCents, 0),
+  }, HttpStatusCodes.OK);
+};
+
+export const studentAccount: TenantRouteHandler<StudentAccountRoute> = async (c) => {
+  const { id } = c.req.valid("param");
+  const db = c.var.db;
+
+  const [student] = await db
+    .select({
+      id: students.id,
+      admissionNumber: students.admissionNumber,
+      givenName: students.givenName,
+      familyName: students.familyName,
+      status: students.status,
+      gradeLevelName: gradeLevels.name,
+      streamName: streams.name,
+    })
+    .from(students)
+    .leftJoin(enrollments, and(
+      eq(enrollments.studentId, students.id),
+      isNull(enrollments.endedOn),
+    ))
+    .leftJoin(streams, eq(enrollments.streamId, streams.id))
+    .leftJoin(gradeLevels, eq(streams.gradeLevelId, gradeLevels.id))
+    .where(eq(students.id, id));
+
+  if (!student)
+    return c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND);
+
+  const contacts = await db
+    .select({
+      name: guardians.name,
+      relationship: studentGuardians.relationship,
+      phone: guardians.phone,
+    })
+    .from(studentGuardians)
+    .innerJoin(guardians, eq(studentGuardians.guardianId, guardians.id))
+    .where(and(eq(studentGuardians.studentId, id), eq(studentGuardians.receivesInvoices, true)))
+    .orderBy(desc(studentGuardians.isPrimary), asc(guardians.name));
+
+  const billed = await db
+    .select({ id: invoices.id, year: academicYears.year, termNumber: terms.number })
+    .from(invoices)
+    .innerJoin(terms, eq(invoices.termId, terms.id))
+    .innerJoin(academicYears, eq(terms.academicYearId, academicYears.id))
+    .where(eq(invoices.studentId, id))
+    .orderBy(asc(academicYears.year), asc(terms.number));
+
+  const received = await db
+    .select()
+    .from(payments)
+    .where(eq(payments.studentId, id))
+    .orderBy(desc(payments.receivedAt), desc(payments.id));
+
+  const standing = await db
+    .select({
+      id: allocations.id,
+      paymentId: allocations.paymentId,
+      invoiceId: allocations.invoiceId,
+      amountCents: allocations.amountCents,
+    })
+    .from(allocations)
+    .innerJoin(payments, eq(allocations.paymentId, payments.id))
+    .where(and(
+      eq(allocations.studentId, id),
+      // Live only while both it and its payment stand, as in lib/balances.ts.
+      isNull(allocations.reversedAt),
+      isNull(payments.reversedAt),
+    ))
+    .orderBy(asc(allocations.allocatedAt), asc(allocations.id));
+
+  const details = await invoiceDetailsFor(db, billed.map(i => i.id));
+  const termOf = new Map(billed.map(({ id: invoiceId, ...term }) => [invoiceId, term]));
+  const { billedCents, paidCents, balanceCents } = await balanceFor(db, id);
+
+  return c.json({
+    student: {
+      id: student.id,
+      admissionNumber: student.admissionNumber,
+      name: `${student.givenName} ${student.familyName}`,
+      status: student.status,
+      gradeLevelName: student.gradeLevelName,
+      streamName: student.streamName,
+    },
+    contacts,
+    billedCents,
+    paidCents,
+    balanceCents,
+    invoices: details.map(invoice => ({
+      id: invoice.id,
+      ...termOf.get(invoice.id)!,
+      issuedOn: invoice.issuedOn,
+      dueOn: invoice.dueOn,
+      voidedAt: invoice.voidedAt?.toISOString() ?? null,
+      totalCents: invoice.totalCents,
+      paidCents: invoice.paidCents,
+      outstandingCents: invoice.outstandingCents,
+      lines: invoice.lines.map(({ id: lineId, description, amountCents }) => ({ id: lineId, description, amountCents })),
+    })),
+    payments: received.map((payment) => {
+      const placed = standing.filter(a => a.paymentId === payment.id);
+      return {
+        id: payment.id,
+        method: payment.method,
+        amountCents: payment.amountCents,
+        reference: payment.reference,
+        receivedAt: payment.receivedAt.toISOString(),
+        reversedAt: payment.reversedAt?.toISOString() ?? null,
+        reversalReason: payment.reversalReason,
+        unallocatedCents: payment.reversedAt
+          ? 0
+          : payment.amountCents - placed.reduce((sum, a) => sum + a.amountCents, 0),
+        allocations: placed.map(a => ({
+          id: a.id,
+          invoiceId: a.invoiceId,
+          ...termOf.get(a.invoiceId)!,
+          amountCents: a.amountCents,
+        })),
+      };
+    }),
   }, HttpStatusCodes.OK);
 };
 

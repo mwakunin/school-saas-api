@@ -12,6 +12,15 @@ import { toZodV4SchemaTyped } from "@/lib/zod-utils";
  */
 export const membershipRole = z.enum(["admin", "bursar", "teacher", "guardian"]);
 
+export const meSchema = toZodV4SchemaTyped(
+  z.object({
+    name: z.string(),
+    /** Every role they hold here: a teacher may also be a parent. */
+    roles: z.array(membershipRole),
+    school: z.object({ id: z.uuid(), name: z.string() }),
+  }),
+);
+
 export const staffMemberSchema = toZodV4SchemaTyped(
   z.object({
     id: z.uuid(),

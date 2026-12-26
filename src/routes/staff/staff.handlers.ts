@@ -14,6 +14,7 @@ import type {
   InviteStaffRoute,
   ListInvitationsRoute,
   ListStaffRoute,
+  MeRoute,
   ResendInvitationRoute,
   RevokeInvitationRoute,
   UpdateStaffRoute,
@@ -49,6 +50,16 @@ function selectStaff() {
     createdAt: memberships.createdAt,
   };
 }
+
+export const me: TenantRouteHandler<MeRoute> = async (c) => {
+  const { id, name } = c.var.school;
+
+  return c.json({
+    name: c.var.user!.name,
+    roles: c.var.membership!.roles,
+    school: { id, name },
+  }, HttpStatusCodes.OK);
+};
 
 export const listStaff: TenantRouteHandler<ListStaffRoute> = async (c) => {
   const query = c.req.valid("query");

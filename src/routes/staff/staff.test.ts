@@ -5,7 +5,7 @@ import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
 import db from "@/db";
-import { memberships } from "@/db/schema";
+import { memberships, user } from "@/db/schema";
 import {
   addMembership,
   backendPid,
@@ -47,6 +47,59 @@ async function seed(subdomain: string) {
 describe("staff", () => {
   beforeEach(async () => {
     await resetDb();
+  });
+
+  describe("who am I", () => {
+    it("tells a signed-in person their name, their school and what they are there", async () => {
+      const school = await makeSchool({ subdomain: "alpha", name: "Alpha Academy" });
+      const bursar = await signInAt(school.id, "bursar");
+      await db.update(user).set({ name: "Grace Njoroge" }).where(eq(user.id, bursar.id));
+
+      const res = await app.request("/me", { headers: tenantHeaders("alpha", bursar) });
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({
+        name: "Grace Njoroge",
+        roles: ["bursar"],
+        school: { id: school.id, name: "Alpha Academy" },
+      });
+    });
+
+    it("answers a parent too, so a page can say what it has for them", async () => {
+      const school = await makeSchool({ subdomain: "alpha" });
+      const parent = await signInAt(school.id, "guardian");
+
+      const res = await app.request("/me", { headers: tenantHeaders("alpha", parent) });
+
+      expect((await res.json()).roles).toEqual(["guardian"]);
+    });
+
+    it("leaves out a role that has been taken away", async () => {
+      const school = await makeSchool({ subdomain: "alpha" });
+      const person = await signInAt(school.id, "bursar");
+      await db.insert(memberships).values({
+        userId: person.id,
+        schoolId: school.id,
+        role: "admin",
+        isActive: false,
+      });
+
+      const res = await app.request("/me", { headers: tenantHeaders("alpha", person) });
+
+      expect((await res.json()).roles).toEqual(["bursar"]);
+    });
+
+    it("tells a stranger nothing, not even that the school exists", async () => {
+      const alpha = await makeSchool({ subdomain: "alpha" });
+      await makeSchool({ subdomain: "beta" });
+      const bursar = await signInAt(alpha.id, "bursar");
+
+      const elsewhere = await app.request("/me", { headers: tenantHeaders("beta", bursar) });
+      const nowhere = await app.request("/me", { headers: tenantHeaders("gamma", bursar) });
+
+      expect([elsewhere.status, nowhere.status]).toEqual([404, 404]);
+      expect(await elsewhere.json()).toEqual(await nowhere.json());
+    });
   });
 
   describe("granting", () => {
