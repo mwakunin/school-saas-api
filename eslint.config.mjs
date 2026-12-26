@@ -12,7 +12,8 @@ export default antfu({
   // CLAUDE.md is the project spec, not source. `formatters: true` runs
   // prettier over markdown, which would repad every table in it — a large
   // whitespace diff over a document whose value is that it reads as prose.
-  ignores: ["**/migrations/*", "CLAUDE.md"],
+  // web/ is its own package and lints itself.
+  ignores: ["**/migrations/*", "CLAUDE.md", "web/**"],
 }, {
   rules: {
     "no-console": ["warn"],

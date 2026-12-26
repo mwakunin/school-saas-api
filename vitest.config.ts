@@ -29,6 +29,8 @@ export default defineConfig({
      */
     testTimeout: 20_000,
     globalSetup: ["./src/test/global-setup.ts"],
+    // web/ is its own package, with its own suite and no database.
+    include: ["src/**/*.test.ts", "seed/**/*.test.ts"],
     env: {
       NODE_ENV: "test",
     },

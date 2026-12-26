@@ -16,6 +16,7 @@
     "outDir": "./dist",
     "skipLibCheck": true
   },
+  "exclude": ["node_modules", "dist", "web"],
   "tsc-alias": {
     "resolveFullPaths": true
   }

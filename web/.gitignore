@@ -1,0 +1,11 @@
+node_modules/
+.next/
+next-env.d.ts
+*.tsbuildinfo
+screenshots/
+
+# Written by `pnpm openapi` in the API; the types made from it are committed.
+openapi.json
+
+.env*
+!.env.example
