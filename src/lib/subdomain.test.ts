@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { subdomainFrom } from "./subdomain";
+import { schoolOriginPattern, subdomainFrom } from "./subdomain";
 
 /**
  * The value this returns picks which school's data a request may touch, so the
@@ -60,5 +60,14 @@ describe("subdomainFrom", () => {
 
   it("refuses an IPv6 literal", () => {
     expect(subdomainFrom("[::1]:9999", "localhost")).toBeNull();
+  });
+});
+
+describe("schoolOriginPattern", () => {
+  it("follows the protocol and port the API is served on", () => {
+    expect(schoolOriginPattern("https://api.example.co.ke", "example.co.ke"))
+      .toBe("https://*.example.co.ke");
+    expect(schoolOriginPattern("http://localhost:9999", "localhost"))
+      .toBe("http://*.localhost:9999");
   });
 });

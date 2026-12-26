@@ -8,6 +8,7 @@ import env from "@/env";
 
 import { emailEnabled, sendEmail } from "./email";
 import { normalizeKenyanPhone, PLACEHOLDER_EMAIL_DOMAIN } from "./phone";
+import { schoolOriginPattern } from "./subdomain";
 
 /**
  * Test seam: the most recent OTP issued per phone number. Populated only when
@@ -69,6 +70,8 @@ if (activeAuthMethods.length === 0) {
 export const auth = betterAuth({
   secret: env.BETTER_AUTH_SECRET,
   baseURL: env.BETTER_AUTH_URL,
+  // baseURL's own origin is always trusted; this adds each school's.
+  trustedOrigins: [schoolOriginPattern(env.BETTER_AUTH_URL, env.ROOT_DOMAIN)],
 
   // Its own connection (`school_auth`): the only role that can read sessions
   // and password hashes, so the role tenant handlers run as cannot.
