@@ -244,6 +244,40 @@ describe("rate limits applied to real endpoints", () => {
     expect(throttled).toBe(true);
   });
 
+  const signInAttempt = () => realApp.request("/api/auth/sign-in/email", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "nobody@example.test", password: "wrong-password-x" }),
+  });
+  const sessionCheck = () => realApp.request("/api/auth/get-session");
+
+  it("lets a page check its session far more often than anyone may try a password", async () => {
+    // A browser asks for the session on every load and every tab focus, and a
+    // whole staff room shares one address.
+    for (let i = 0; i < 40; i += 1)
+      expect((await sessionCheck()).status).toBe(200);
+
+    // And those checks spend none of the sign-in attempts.
+    expect((await signInAttempt()).status).toBe(401);
+  });
+
+  it("still answers a session check once sign-in attempts are used up", async () => {
+    for (let i = 0; i < 11; i += 1)
+      await signInAttempt();
+
+    expect((await signInAttempt()).status).toBe(429);
+    expect((await sessionCheck()).status).toBe(200);
+  });
+
+  it("stops a flood of session checks", async () => {
+    const statuses = [];
+    for (let i = 0; i < 301; i += 1)
+      statuses.push((await sessionCheck()).status);
+
+    expect(statuses.slice(0, 300).every(s => s === 200)).toBe(true);
+    expect(statuses[300]).toBe(429);
+  });
+
   // The M-Pesa C2B confirmation endpoint must also stay unthrottled —
   // Safaricom retries, and dropping a confirmation loses track of real money.
   // That assertion returns with the endpoint itself in step 5; it is not
