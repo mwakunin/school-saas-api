@@ -29,6 +29,11 @@ const SRC = path.resolve(import.meta.dirname, "..");
 const OWNER_ALLOWLIST = new Map([
   ["db/index.ts", "defines it"],
   ["db/migrate.ts", "runs migrations, before any tenant exists"],
+  [
+    "jobs/outbox-worker.ts",
+    "claims queued work across schools, and touches only the queue here; each "
+    + "job runs in its own school's tenant transaction",
+  ],
   ["middlewares/tenant.ts", "resolves subdomain -> school, the one bootstrap read"],
   ["routes/superadmin/superadmin.handlers.ts", "the cross-tenant plane by design"],
   [

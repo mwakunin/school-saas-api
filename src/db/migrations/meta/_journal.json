@@ -148,6 +148,13 @@
       "when": 1798294674794,
       "tag": "0020_audit_money_changes",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1798295093398,
+      "tag": "0021_outbox",
+      "breakpoints": true
     }
   ]
 }

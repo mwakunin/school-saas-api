@@ -4,6 +4,16 @@ import { createSelectSchema } from "drizzle-zod";
 import { smsMessages } from "@/db/schema";
 import { toZodV4SchemaTyped } from "@/lib/zod-utils";
 
+const SMS_STATUSES = [
+  "queued",
+  "sending",
+  "sent",
+  "delivered",
+  "failed",
+  "rejected",
+  "unknown",
+] as const satisfies ReadonlyArray<(typeof smsMessages.$inferSelect)["status"]>;
+
 export const smsMessageSchema = toZodV4SchemaTyped(createSelectSchema(smsMessages));
 
 /**
@@ -71,16 +81,14 @@ export const broadcastResultSchema = toZodV4SchemaTyped(
     /** Null on a dry run — nothing was queued, so there is no batch. */
     batchId: z.uuid().nullable(),
     recipients: z.number().int(),
-    /** Estimated before sending, from the provider's figures after. */
+    /** Our estimate. What the provider charged is on `GET /sms?batchId=`. */
     estimatedSegments: z.number().int(),
     estimatedCostCents: z.number().int(),
-    sent: z.number().int(),
-    failed: z.number().int(),
     /**
-     * Queued, with no outcome recorded. Above zero when a repeated request
-     * arrives while the first is still sending.
+     * Messages now on their way; zero for a preview. Follow them with
+     * `GET /sms?batchId=`.
      */
-    pending: z.number().int(),
+    queued: z.number().int(),
     /** A handful, so a bursar can eyeball the wording before spending. */
     sample: z.array(z.object({ to: z.string(), body: z.string() })),
     /** Families skipped, and why — a guardian with no phone is invisible otherwise. */
@@ -93,7 +101,7 @@ export const broadcastResultSchema = toZodV4SchemaTyped(
 
 export const listSmsQuerySchema = z.object({
   batchId: z.uuid().optional(),
-  status: z.enum(["queued", "sent", "delivered", "failed", "rejected"]).optional(),
+  status: z.enum(SMS_STATUSES).optional(),
   kind: z.enum(["results", "fees", "announcement"]).optional(),
   studentId: z.uuid().optional(),
   limit: z.coerce.number().int().min(1).max(200).default(50),
@@ -106,6 +114,13 @@ export const smsListSchema = toZodV4SchemaTyped(
     total: z.number().int(),
     /** What this selection has cost so far — the question a school asks. */
     totalCostCents: z.number().int(),
+    /**
+     * How many of the selection are at each status, leaving out those with
+     * none. A batch is finished once nothing is `queued` or `sending`.
+     * `unknown` is worth a look: the provider never answered, so the text may
+     * or may not have gone, and nothing sends it again.
+     */
+    byStatus: z.partialRecord(z.enum(SMS_STATUSES), z.number().int()),
   }),
 );
 

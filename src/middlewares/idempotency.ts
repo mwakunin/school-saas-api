@@ -54,18 +54,8 @@ export function requireIdempotencyKey(appliesTo: (body: unknown) => boolean = ()
     await next();
 
     // An error status rolls the request back, and the claim with it.
-    const answered = c.res;
-    if (answered.status >= 400)
-      return;
-
-    await keepAnswer(c.var.db, claim, answered);
-
-    // Work after the commit may replace the answer (the texts have now gone).
-    // Registered last, so it runs once that work has finished.
-    c.var.afterCommit(async (inTenant) => {
-      if (c.res !== answered)
-        await inTenant(tx => keepAnswer(tx, claim, c.res));
-    });
+    if (c.res.status < 400)
+      await keepAnswer(c.var.db, claim, c.res);
   });
 }
 

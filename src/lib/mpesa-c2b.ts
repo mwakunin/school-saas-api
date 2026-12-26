@@ -122,6 +122,11 @@ export async function accessTokenFor(
   return request;
 }
 
+/** Safaricom said no, as opposed to "not now": asking again changes nothing. */
+function isRefusal(status: number): boolean {
+  return status >= 400 && status < 500 && status !== 429;
+}
+
 async function mintToken(credentials: DarajaCredentials, cacheKey: string): Promise<string> {
   const basic = Buffer
     .from(`${credentials.consumerKey}:${credentials.consumerSecret}`)
@@ -140,6 +145,7 @@ async function mintToken(credentials: DarajaCredentials, cacheKey: string): Prom
       `Daraja token request failed (${res.status})`,
       res.status,
       await res.text().catch(() => undefined),
+      isRefusal(res.status),
     );
   }
 
@@ -220,7 +226,7 @@ export async function registerC2bUrls(input: {
         : `URL registration rejected (${res.status})`,
       res.status,
       body,
-      res.status >= 400 && res.status < 500,
+      isRefusal(res.status),
     );
   }
 }

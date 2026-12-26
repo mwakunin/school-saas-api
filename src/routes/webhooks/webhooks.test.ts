@@ -3,9 +3,10 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import app from "@/app";
 import db from "@/db";
-import { mpesaTransactions, payments, schools } from "@/db/schema";
+import { mpesaTransactions, outbox, payments, schools } from "@/db/schema";
+import { drainOutbox } from "@/jobs/outbox-worker";
 import { generateCallbackToken } from "@/lib/crypto";
-import { makeSchool, resetDb } from "@/test/helpers";
+import { makeSchool, makeStudent, resetDb } from "@/test/helpers";
 
 /**
  * The Safaricom callback.
@@ -92,10 +93,92 @@ describe("m-Pesa C2B webhook", () => {
     });
 
     it("creates no payment — matching is a separate step", async () => {
-      const { token } = await withPaybill("alpha");
+      const { school, token } = await withPaybill("alpha");
+      await makeStudent(school, "2026/118");
       await post(`/webhooks/mpesa/c2b/${token}/confirmation`, CONFIRMATION);
 
+      // Safaricom has its answer, and the matching is still to be done.
       expect(await db.select().from(payments)).toHaveLength(0);
+      expect(await db.select().from(outbox)).toMatchObject([
+        { schoolId: school.id, operation: "mpesa.match", status: "pending" },
+      ]);
+    });
+  });
+
+  describe("matching once Safaricom has its answer", () => {
+    it("credits the child whose number the parent typed", async () => {
+      const { school, token } = await withPaybill("alpha");
+      const child = await makeStudent(school, "2026/118");
+      await post(`/webhooks/mpesa/c2b/${token}/confirmation`, CONFIRMATION);
+
+      await drainOutbox();
+
+      const [stored] = await db.select().from(mpesaTransactions);
+      expect(stored.status).toBe("allocated");
+      expect(await db.select().from(payments)).toMatchObject([{
+        studentId: child.id,
+        mpesaTransactionId: stored.id,
+        amountCents: 1_800_000,
+        method: "mpesa",
+        reference: "RKTQDM7W6S",
+        // Nobody recorded it, so it names nobody.
+        recordedBy: null,
+      }]);
+    });
+
+    it("leaves a reference that names nobody for a person", async () => {
+      const { school, token } = await withPaybill("alpha");
+      await makeStudent(school, "2026/118");
+      // Another school does have an `ADM 118`. It is not this school's child.
+      await makeStudent(await makeSchool({ subdomain: "beta" }), "ADM 118");
+      await post(`/webhooks/mpesa/c2b/${token}/confirmation`, {
+        ...CONFIRMATION,
+        BillRefNumber: "ADM 118",
+      });
+
+      expect(await drainOutbox()).toMatchObject({ done: 1 });
+
+      const [stored] = await db.select().from(mpesaTransactions);
+      expect(stored.status).toBe("unmatched");
+      expect(await db.select().from(payments)).toHaveLength(0);
+    });
+
+    it("pays once, however often Safaricom delivers it", async () => {
+      const { school, token } = await withPaybill("alpha");
+      await makeStudent(school, "2026/118");
+      await post(`/webhooks/mpesa/c2b/${token}/confirmation`, CONFIRMATION);
+      await post(`/webhooks/mpesa/c2b/${token}/confirmation`, CONFIRMATION);
+      await drainOutbox();
+      await post(`/webhooks/mpesa/c2b/${token}/confirmation`, CONFIRMATION);
+      await drainOutbox();
+
+      expect(await db.select().from(outbox)).toHaveLength(1);
+      expect(await db.select().from(payments)).toHaveLength(1);
+    });
+
+    it("does not match a confirmation it refused", async () => {
+      const { school, token } = await withPaybill("alpha");
+      await makeStudent(school, "2026/118");
+      await post(`/webhooks/mpesa/c2b/${token}/confirmation`, {
+        ...CONFIRMATION,
+        BusinessShortCode: "999999",
+      });
+
+      await drainOutbox();
+
+      expect(await db.select().from(payments)).toHaveLength(0);
+    });
+
+    it("leaves alone what a bursar dealt with first", async () => {
+      const { school, token } = await withPaybill("alpha");
+      await makeStudent(school, "2026/118");
+      await post(`/webhooks/mpesa/c2b/${token}/confirmation`, CONFIRMATION);
+      await db.update(mpesaTransactions).set({ status: "rejected", statusReason: "Not ours" });
+
+      expect(await drainOutbox()).toMatchObject({ skipped: 1 });
+
+      expect(await db.select().from(payments)).toHaveLength(0);
+      expect((await db.select().from(mpesaTransactions))[0].status).toBe("rejected");
     });
   });
 

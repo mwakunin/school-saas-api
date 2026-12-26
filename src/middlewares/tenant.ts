@@ -2,7 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { createMiddleware } from "hono/factory";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 
-import type { AfterCommit, AppBindings, TenantBindings } from "@/lib/types";
+import type { AppBindings, TenantBindings } from "@/lib/types";
 
 import db from "@/db";
 import { memberships, schools } from "@/db/schema";
@@ -59,8 +59,8 @@ async function resolveSchool(subdomain: string) {
  * each request atomic: a handler that throws halfway through leaves nothing
  * behind.
  *
- * Work left with `c.var.afterCommit` runs once that transaction has committed
- * and given its connection back.
+ * Work queued with `enqueue` (lib/outbox.ts) is started once that transaction
+ * has committed and given its connection back.
  */
 export const withTenant = createMiddleware<TenantBindings>(async (c, next) => {
   const subdomain = subdomainFrom(c.req.header("host"), env.ROOT_DOMAIN);
@@ -110,12 +110,9 @@ export const withTenant = createMiddleware<TenantBindings>(async (c, next) => {
   if (c.var.db)
     return next();
 
-  const afterCommit: AfterCommit[] = [];
-
-  const committed = await runAsSchool(school.id, async (tx) => {
+  await runAsSchool(school.id, async (tx) => {
     c.set("school", school);
     c.set("db", tx);
-    c.set("afterCommit", work => void afterCommit.push(work));
 
     await next();
 
@@ -129,23 +126,11 @@ export const withTenant = createMiddleware<TenantBindings>(async (c, next) => {
      */
     if (c.res.status >= 400)
       throw new RollbackOnErrorStatus(c.res.status);
-
-    return true;
   }).catch((err) => {
     // The rollback did its job; the response the handler built still stands.
-    if (err instanceof RollbackOnErrorStatus)
-      return false;
-    throw err;
+    if (!(err instanceof RollbackOnErrorStatus))
+      throw err;
   });
-
-  if (!committed)
-    return;
-
-  for (const work of afterCommit) {
-    const answer = await work(fn => runAsSchool(school.id, fn));
-    if (answer)
-      c.res = answer;
-  }
 });
 
 /** Internal signal: unwind the transaction but keep the handler's response. */

@@ -1,10 +1,8 @@
 import type { Context } from "hono";
 
-import { pinoLogger as logger } from "hono-pino";
-import pino from "pino";
-import pretty from "pino-pretty";
+import { pinoLogger as honoPino } from "hono-pino";
 
-import env from "@/env";
+import { logger } from "@/lib/logger";
 
 /**
  * The message on a request's log line.
@@ -20,10 +18,8 @@ export function requestLogMessage(c: Pick<Context, "error">): string {
 }
 
 export function pinoLogger() {
-  return logger({
-    pino: pino({
-      level: env.LOG_LEVEL || "info",
-    }, env.NODE_ENV === "production" ? undefined : pretty()),
+  return honoPino({
+    pino: logger,
     http: { onResMessage: requestLogMessage },
   });
 }

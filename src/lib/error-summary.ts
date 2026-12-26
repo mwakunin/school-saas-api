@@ -36,3 +36,9 @@ export function summarizeError(err: unknown): ErrorSummary {
     summary.constraint = constraint;
   return summary;
 }
+
+/** The same on one line, for a column like `outbox.last_error`. */
+export function errorLine(err: unknown): string {
+  const s = summarizeError(err);
+  return [s.name, s.code, s.constraint, s.message].filter(Boolean).join(" | ");
+}

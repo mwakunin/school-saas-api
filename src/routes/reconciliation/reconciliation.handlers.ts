@@ -1,11 +1,11 @@
-import { and, asc, count, eq, ilike, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, ilike, or, sql } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
 import type { AppDb } from "@/db";
 import type { TenantRouteHandler } from "@/lib/types";
 
-import { allocations, mpesaTransactions, payments, schools, students } from "@/db/schema";
+import { allocations, mpesaTransactions, outbox, payments, schools, students } from "@/db/schema";
 import {
   // Aliased: the route handlers below carry the resource's own names.
   recordAllocations as allocatePayment,
@@ -16,11 +16,8 @@ import { recordAudit } from "@/lib/audit";
 import { balancesFor } from "@/lib/balances";
 import { encryptSecret, generateCallbackToken } from "@/lib/crypto";
 import { isForeignKeyViolation, isUniqueViolation } from "@/lib/db-errors";
-import { MpesaError } from "@/lib/mpesa";
 import {
   confirmationUrlFor,
-  credentialsFor,
-  registerC2bUrls,
   serialiseCredentials,
   validationUrlFor,
 } from "@/lib/mpesa-c2b";
@@ -32,6 +29,8 @@ import {
   normalisedAdmissionNumber,
   normaliseReference,
 } from "@/lib/mpesa-matching";
+import { registrationSubject } from "@/lib/mpesa-registration";
+import { enqueue } from "@/lib/outbox";
 
 import type {
   AllocateRoute,
@@ -219,10 +218,13 @@ export const allocate: TenantRouteHandler<AllocateRoute> = async (c) => {
   const body = c.req.valid("json");
   const db = c.var.db;
 
+  // Locked before its payment is written, as the matcher does. In the other
+  // order the two can each hold what the other is waiting for.
   const [transaction] = await db
     .select()
     .from(mpesaTransactions)
-    .where(eq(mpesaTransactions.id, id));
+    .where(eq(mpesaTransactions.id, id))
+    .for("update");
 
   if (!transaction) {
     return c.json(
@@ -251,9 +253,9 @@ export const allocate: TenantRouteHandler<AllocateRoute> = async (c) => {
     });
   }
   catch (err) {
-    // Another bursar allocated it between the read above and this write. The
-    // partial unique index is what catches it; without it the double-click
-    // would credit one receipt to two families.
+    // The lock above is what stops two people allocating it at once. The
+    // partial unique index stands behind it, so that one receipt is never
+    // credited to two families whatever the code does.
     if (isUniqueViolation(err)) {
       return c.json(
         { message: "This payment was allocated by someone else a moment ago" },
@@ -444,7 +446,10 @@ export const reject: TenantRouteHandler<RejectRoute> = async (c) => {
   const [transaction] = await db
     .select({ status: mpesaTransactions.status })
     .from(mpesaTransactions)
-    .where(eq(mpesaTransactions.id, id));
+    .where(eq(mpesaTransactions.id, id))
+    // The matcher works on new confirmations in the background. Locked, so it
+    // cannot credit a family between this check and the write below.
+    .for("update");
 
   if (!transaction) {
     return c.json(
@@ -548,12 +553,59 @@ export const runMatcher: TenantRouteHandler<RunMatcherRoute> = async (c) => {
 // Settings
 // ---------------------------------------------------------------------------
 
-function settingsFor(school: {
+const settingsColumns = {
+  id: schools.id,
+  mpesaShortcode: schools.mpesaShortcode,
+  mpesaCredentials: schools.mpesaCredentials,
+  mpesaCallbackToken: schools.mpesaCallbackToken,
+  mpesaUrlsRegisteredAt: schools.mpesaUrlsRegisteredAt,
+};
+
+/**
+ * Where the last request to register this paybill's callback URLs got to.
+ *
+ * Read from the queue rather than kept beside the settings, so the two cannot
+ * disagree about whether Safaricom is still being asked. Only this paybill's
+ * requests: what Safaricom said about an earlier one is no news about this.
+ */
+async function registrationOf(db: AppDb, school: {
+  id: string;
+  mpesaShortcode: string | null;
+  mpesaUrlsRegisteredAt: Date | null;
+}) {
+  const registeredAt = school.mpesaUrlsRegisteredAt;
+  const [last] = school.mpesaShortcode
+    ? await db
+        .select({ status: outbox.status, lastError: outbox.lastError })
+        .from(outbox)
+        .where(and(
+          eq(outbox.operation, "mpesa.register_urls"),
+          eq(outbox.subjectId, registrationSubject(school.id, school.mpesaShortcode)),
+        ))
+        .orderBy(desc(outbox.createdAt))
+        .limit(1)
+    : [];
+
+  const asking = last?.status === "pending" || last?.status === "failed";
+  return {
+    urlRegistration: asking
+      ? last.status as "pending" | "failed"
+      : registeredAt ? "registered" as const : "not_registered" as const,
+    urlsRegisteredAt: registeredAt,
+    // `errorLine` puts the error's class and code first; the message is last.
+    urlRegistrationError: asking ? last.lastError?.split(" | ").at(-1) ?? null : null,
+  };
+}
+
+async function settingsFor(db: AppDb, school: {
+  id: string;
   mpesaShortcode: string | null;
   mpesaCredentials: string | null;
   mpesaCallbackToken: string | null;
+  mpesaUrlsRegisteredAt: Date | null;
 }) {
   return {
+    ...await registrationOf(db, school),
     shortcode: school.mpesaShortcode,
     // Whether, never what. The credentials cannot be read back through the API
     // at all — a support session with a screen share must not be able to leak
@@ -570,11 +622,7 @@ function settingsFor(school: {
 
 export const getMpesaSettings: TenantRouteHandler<GetMpesaSettingsRoute> = async (c) => {
   const [school] = await c.var.db
-    .select({
-      mpesaShortcode: schools.mpesaShortcode,
-      mpesaCredentials: schools.mpesaCredentials,
-      mpesaCallbackToken: schools.mpesaCallbackToken,
-    })
+    .select(settingsColumns)
     .from(schools)
     .limit(1);
 
@@ -585,7 +633,7 @@ export const getMpesaSettings: TenantRouteHandler<GetMpesaSettingsRoute> = async
     );
   }
 
-  return c.json(settingsFor(school), HttpStatusCodes.OK);
+  return c.json(await settingsFor(c.var.db, school), HttpStatusCodes.OK);
 };
 
 export const configureMpesa: TenantRouteHandler<ConfigureMpesaRoute> = async (c) => {
@@ -645,12 +693,10 @@ export const configureMpesa: TenantRouteHandler<ConfigureMpesaRoute> = async (c)
       mpesaShortcode: body.shortcode,
       mpesaCredentials: encrypted,
       mpesaCallbackToken: callbackToken,
+      // Safaricom has been told about the old number, never about this one.
+      ...(existing.mpesaShortcode === body.shortcode ? {} : { mpesaUrlsRegisteredAt: null }),
     })
-    .returning({
-      mpesaShortcode: schools.mpesaShortcode,
-      mpesaCredentials: schools.mpesaCredentials,
-      mpesaCallbackToken: schools.mpesaCallbackToken,
-    });
+    .returning(settingsColumns);
 
   /*
    * Whoever controls this number receives every parent's fees, which makes it
@@ -669,50 +715,22 @@ export const configureMpesa: TenantRouteHandler<ConfigureMpesaRoute> = async (c)
     detail: { shortcodeBefore: existing.mpesaShortcode, shortcodeAfter: body.shortcode },
   });
 
-  const settings = settingsFor(updated);
-
-  if (!body.registerUrls)
-    return c.json(settings, HttpStatusCodes.OK);
-
   /*
-   * Registration is attempted AFTER the credentials are committed, and its
-   * failure does not roll them back.
+   * Queued with the save, and asked once it is committed.
    *
-   * After the commit, and not merely after the UPDATE: an error status rolls
-   * the request's transaction back, so a 502 returned from in here undid the
-   * very save it reported. Safaricom may also have registered the URL before
-   * the failure — a lost answer looks the same as a refusal — and from then on
-   * it posts real payments to this token, which must therefore already be on
-   * record when it first hears of it.
-   *
-   * Safaricom's sandbox rejects a re-registration for a shortcode that already
-   * has URLs, and production has its own reasons to refuse. Losing a correctly
-   * entered credential because a separate remote call failed would make the
-   * screen impossible to use — the operator would re-enter the same values and
-   * see the same error.
+   * Safaricom can register a URL and lose the answer, and from then on it
+   * posts real payments to this token — which must therefore already be on
+   * record when it first hears of it. Its refusal, or its silence, cannot undo
+   * the save either: the operator would re-enter the same values and see the
+   * same error.
    */
-  c.var.afterCommit(async () => {
-    try {
-      await registerC2bUrls({
-        shortcode: body.shortcode,
-        credentials: credentialsFor({ name: "this school", mpesaCredentials: encrypted }),
-        confirmationUrl: settings.confirmationUrl!,
-        validationUrl: settings.validationUrl!,
-      });
-    }
-    catch (err) {
-      c.var.logger.error({ err }, "Daraja refused C2B URL registration");
+  if (body.registerUrls) {
+    await enqueue(db, [{
+      schoolId: c.var.school.id,
+      operation: "mpesa.register_urls",
+      subjectId: registrationSubject(c.var.school.id, body.shortcode),
+    }]);
+  }
 
-      return c.json(
-        {
-          message: err instanceof MpesaError
-            ? `Credentials saved, but Safaricom refused the URL registration: ${err.message}`
-            : "Credentials saved, but the URL registration failed",
-        },
-        HttpStatusCodes.BAD_GATEWAY,
-      );
-    }
-  });
-
-  return c.json(settings, HttpStatusCodes.OK);
+  return c.json(await settingsFor(db, updated), HttpStatusCodes.OK);
 };
