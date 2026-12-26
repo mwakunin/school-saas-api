@@ -35,8 +35,10 @@ import type {
   ListGuardiansRoute,
   ListRoute,
   ReadmitRoute,
+  UnlinkGuardianAccountRoute,
   UnlinkGuardianRoute,
   UpdateGuardianLinkRoute,
+  UpdateGuardianRoute,
   UpdateRoute,
 } from "./students.routes";
 
@@ -723,6 +725,85 @@ export const createGuardian: TenantRouteHandler<CreateGuardianRoute> = async (c)
   return c.json(created, HttpStatusCodes.CREATED);
 };
 
+export const updateGuardian: TenantRouteHandler<UpdateGuardianRoute> = async (c) => {
+  const { id } = c.req.valid("param");
+  const body = c.req.valid("json");
+  const db = c.var.db;
+
+  // Locked, so what the log says it was is what it was.
+  const [before] = await db
+    .select()
+    .from(guardians)
+    .where(eq(guardians.id, id))
+    .for("update");
+
+  if (!before) {
+    return c.json(
+      { message: HttpStatusPhrases.NOT_FOUND },
+      HttpStatusCodes.NOT_FOUND,
+    );
+  }
+
+  const fields = Object.keys(body) as Array<keyof typeof body>;
+  const changed = fields.filter(field => body[field] !== before[field]);
+  if (changed.length === 0)
+    return c.json(before, HttpStatusCodes.OK);
+
+  if (body.phone && changed.includes("phone")) {
+    const [existing] = await db
+      .select()
+      .from(guardians)
+      .where(eq(guardians.phone, body.phone));
+
+    if (existing) {
+      return c.json(
+        {
+          message: "Another guardian at this school already has this phone number",
+          existing,
+        },
+        HttpStatusCodes.CONFLICT,
+      );
+    }
+  }
+
+  const after = { ...before, ...body };
+
+  /*
+   * A number taken off the record may soon be somebody else's, and holding it
+   * is all it takes to sign in. So the account that signs in with it stops
+   * being this guardian's.
+   */
+  const dropped = [before.phone, before.altPhone]
+    .filter(phone => phone !== null && phone !== after.phone && phone !== after.altPhone);
+  const [holder] = before.userId && dropped.length > 0
+    ? await db
+        .select({ id: user.id })
+        .from(user)
+        .where(and(eq(user.id, before.userId), inArray(user.phoneNumber, dropped as string[])))
+    : [];
+
+  const [updated] = await db
+    .update(guardians)
+    .set({ ...body, ...(holder ? { userId: null } : {}) })
+    .where(eq(guardians.id, id))
+    .returning();
+
+  await recordAudit(db, {
+    schoolId: c.var.school.id,
+    actorId: c.var.user!.id,
+    action: "guardian.changed",
+    entityType: "guardian",
+    entityId: id,
+    summary: `Changed ${before.name}'s details${holder ? " and unlinked the account on the old number" : ""}`,
+    detail: {
+      changes: Object.fromEntries(changed.map(field => [field, { from: before[field], to: updated[field] }])),
+      ...(holder ? { unlinkedUserId: holder.id } : {}),
+    },
+  });
+
+  return c.json(updated, HttpStatusCodes.OK);
+};
+
 export const linkGuardian: TenantRouteHandler<LinkGuardianRoute> = async (c) => {
   const { id } = c.req.valid("param");
   const body = c.req.valid("json");
@@ -946,4 +1027,43 @@ export const linkGuardianAccount: TenantRouteHandler<LinkGuardianAccountRoute> =
   });
 
   return c.json(linked, HttpStatusCodes.OK);
+};
+
+export const unlinkGuardianAccount: TenantRouteHandler<UnlinkGuardianAccountRoute> = async (c) => {
+  const { id } = c.req.valid("param");
+  const db = c.var.db;
+
+  const [before] = await db
+    .select()
+    .from(guardians)
+    .where(eq(guardians.id, id))
+    .for("update");
+
+  if (!before) {
+    return c.json(
+      { message: HttpStatusPhrases.NOT_FOUND },
+      HttpStatusCodes.NOT_FOUND,
+    );
+  }
+
+  if (!before.userId)
+    return c.json(before, HttpStatusCodes.OK);
+
+  const [unlinked] = await db
+    .update(guardians)
+    .set({ userId: null })
+    .where(eq(guardians.id, id))
+    .returning();
+
+  await recordAudit(db, {
+    schoolId: c.var.school.id,
+    actorId: c.var.user!.id,
+    action: "guardian.unlinked",
+    entityType: "guardian",
+    entityId: id,
+    summary: `Unlinked ${before.name} from their portal account`,
+    detail: { userId: before.userId },
+  });
+
+  return c.json(unlinked, HttpStatusCodes.OK);
 };

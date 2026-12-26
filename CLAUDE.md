@@ -623,7 +623,7 @@ Linking an account to a guardian record happens two ways, and both are needed:
 - **In production they need Africa's Talking live** (`AT_ENV=production`). Otherwise the routes answer 404, because the sandbox accepts a text and delivers it to nobody.
 - **There are no passwords by phone.** Those routes of Better Auth's are switched off: a reset by phone would be taken as proof of the email address.
 
-A number that changes hands takes its account with it: whoever holds the SIM can sign in. When a parent reports a new number, the office changes it on the guardian record **and** ends the old account's access under `/memberships`.
+**A number that is given up is sold to somebody else**, who can then sign in with it. So when the office replaces a number (`PATCH /guardians/{id}`), the account that signs in with the old one is unlinked in the same act; the parent signs in with the new number and claims again. `POST /guardians/{id}/unlink` is for the other cases: the wrong account was linked, or the parent lost theirs. Both are audited.
 
 `withMembership` **loads** the membership; `requireMembershipRole` **refuses**. They used to be one thing, and that made `POST /portal/claim` unreachable by the only people who need it — a parent arrives with no membership and the claim is what grants them one. The 404 moved rather than went: an empty role set is refused with NOT_FOUND, so a signed-in stranger still cannot tell a school that exists from one that does not, while a member holding the wrong role gets an honest 403.
 

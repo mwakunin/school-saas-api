@@ -179,6 +179,8 @@ export const claim: TenantRouteHandler<ClaimRoute> = async (c) => {
         .where(and(
           eq(guardians.id, unclaimed[0].id),
           isNull(guardians.userId),
+          // Again, in case the office replaced the number since it was read.
+          or(...matchers),
         ))
         .returning({ id: guardians.id });
 

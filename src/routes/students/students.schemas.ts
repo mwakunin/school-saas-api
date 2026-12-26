@@ -262,6 +262,20 @@ export const createGuardianSchema = toZodV4SchemaTyped(
   }),
 );
 
+export const updateGuardianSchema = toZodV4SchemaTyped(
+  z.object({
+    name: z.string().min(1).max(200).optional(),
+    phone: kenyanPhone.optional(),
+    altPhone: kenyanPhone.nullable().optional(),
+    email: z.email().nullable().optional(),
+    nationalId: z.string().max(50).nullable().optional(),
+    occupation: z.string().max(100).nullable().optional(),
+  }).refine(
+    v => Object.keys(v).length > 0,
+    { message: "No updates provided" },
+  ),
+);
+
 export const linkGuardianSchema = toZodV4SchemaTyped(
   z.object({
     /** Link an existing guardian — the sibling case. */

@@ -24,6 +24,7 @@ import {
   studentDetailSchema,
   studentListItemSchema,
   updateGuardianLinkSchema,
+  updateGuardianSchema,
   updateStudentSchema,
 } from "./students.schemas";
 
@@ -39,6 +40,12 @@ const tags = ["Students"];
  */
 const staffRead = requireMembershipRole("admin", "bursar", "teacher");
 const officeOnly = requireMembershipRole("admin", "bursar");
+
+/** Carries the record that has the number, so the caller can use that one. */
+const phoneTakenSchema = z.object({
+  message: z.string(),
+  existing: selectGuardianSchema,
+});
 
 const errorResponses = {
   [HttpStatusCodes.UNAUTHORIZED]: jsonContent(unauthorizedSchema, "Not signed in"),
@@ -264,10 +271,7 @@ export const createGuardian = createRoute({
   responses: {
     [HttpStatusCodes.CREATED]: jsonContent(selectGuardianSchema, "The new guardian"),
     [HttpStatusCodes.CONFLICT]: jsonContent(
-      z.object({
-        message: z.string(),
-        existing: selectGuardianSchema,
-      }),
+      phoneTakenSchema,
       "A guardian with this phone number already exists here",
     ),
     [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
@@ -378,6 +382,55 @@ export const linkGuardianAccount = createRoute({
   },
 });
 
+export const unlinkGuardianAccount = createRoute({
+  tags,
+  method: "post",
+  path: "/guardians/{id}/unlink",
+  summary: "Unlink a guardian from its portal account",
+  description:
+    "So that another account can be linked: the wrong one was, or the parent "
+    + "lost theirs. An account whose verified phone or email is still on the "
+    + "record can claim it again. To end somebody's access for good, "
+    + "deactivate their membership instead.",
+  middleware: [officeOnly],
+  request: { params: IdUUIDParamsSchema },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(selectGuardianSchema, "The guardian, held by nobody"),
+    ...errorResponses,
+  },
+});
+
+export const updateGuardian = createRoute({
+  tags,
+  method: "patch",
+  path: "/guardians/{id}",
+  summary: "Correct a guardian's details",
+  description:
+    "Parents sign in with a code texted to their number, so replacing a number "
+    + "also unlinks the account that signs in with the old one: whoever holds "
+    + "that line next must not see the children. The parent signs in with the "
+    + "new number and claims the record again.",
+  middleware: [officeOnly],
+  request: {
+    params: IdUUIDParamsSchema,
+    body: jsonContentRequired(updateGuardianSchema, "The corrections"),
+  },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(selectGuardianSchema, "The updated guardian"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(
+      phoneTakenSchema,
+      "Another guardian here already has this phone number",
+    ),
+    [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
+      createErrorSchema(updateGuardianSchema),
+      "Validation error",
+    ),
+    ...errorResponses,
+  },
+});
+
+export type UnlinkGuardianAccountRoute = typeof unlinkGuardianAccount;
+export type UpdateGuardianRoute = typeof updateGuardian;
 export type LinkGuardianAccountRoute = typeof linkGuardianAccount;
 export type ListGuardiansRoute = typeof listGuardians;
 export type GetGuardianRoute = typeof getGuardian;
