@@ -55,8 +55,13 @@ async function seed(subdomain: string) {
   return { school, blue, admin, bursar, teacher, term, maths, student, subdomain };
 }
 
+/** A fresh idempotency key per call: each one is its own act, never a retry. */
 function jsonHeaders(subdomain: string, user: TestUser) {
-  return { "content-type": "application/json", ...tenantHeaders(subdomain, user) };
+  return {
+    "content-type": "application/json",
+    "idempotency-key": crypto.randomUUID(),
+    ...tenantHeaders(subdomain, user),
+  };
 }
 
 describe("document verification", () => {

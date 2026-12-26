@@ -76,6 +76,11 @@ export const broadcastResultSchema = toZodV4SchemaTyped(
     estimatedCostCents: z.number().int(),
     sent: z.number().int(),
     failed: z.number().int(),
+    /**
+     * Queued, with no outcome recorded. Above zero when a repeated request
+     * arrives while the first is still sending.
+     */
+    pending: z.number().int(),
     /** A handful, so a bursar can eyeball the wording before spending. */
     sample: z.array(z.object({ to: z.string(), body: z.string() })),
     /** Families skipped, and why — a guardian with no phone is invisible otherwise. */
