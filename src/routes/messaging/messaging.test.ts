@@ -200,6 +200,21 @@ describe("messaging", () => {
       expect(rows[0].batchId).toBe(result.batchId);
     });
 
+    it("fits the usual reminder in one unit", async () => {
+      /*
+       * One character outside the plain alphabet drops a unit from 160
+       * characters to 70, so a dash in the usual words charged every school
+       * three times over for every family.
+       */
+      const ctx = await seed("alpha");
+
+      const preview = await (await post("/sms/fee-reminders", {
+        minBalanceCents: 0,
+      }, jsonHeaders("alpha", ctx.bursar))).json();
+
+      expect(preview.estimatedSegments).toBe(preview.recipients);
+    });
+
     it("puts the admission number in a fee reminder", async () => {
       const ctx = await seed("alpha");
       await makeInvoice(ctx.school, ctx.pupils[0].student, { totalCents: 1_500_000 });
