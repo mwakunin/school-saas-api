@@ -6,6 +6,7 @@ import type { TestUser } from "@/test/helpers";
 import app from "@/app";
 import db, { appPool } from "@/db";
 import { auditLog } from "@/db/schema";
+import { recordAudit } from "@/lib/audit";
 import { pgErrorCode } from "@/lib/db-errors";
 import {
   makeInvoice,
@@ -185,6 +186,14 @@ describe("audit log", () => {
 
       const removed = recorded.find(e => e.detail.change === "removed")!;
       expect(removed.detail.before).toMatchObject({ name: "Lunch", amountCents: 300_000 });
+
+      // Two fees may share a name and an amount, so only the id says which.
+      expect(lowered.detail.after.id).toBe(item("Tuition").id);
+      expect(removed.detail.before.id).toBe(item("Lunch").id);
+      const [added, created] = ["added", "created"].map(change =>
+        recorded.find(e => e.detail.change === change)!);
+      expect(added.detail.after.id).toBe(item("Lunch").id);
+      expect(created.detail.items[0].id).toBe(item("Tuition").id);
     });
 
     it("records a term's invoicing once, and a preview of it not at all", async () => {
@@ -242,6 +251,30 @@ describe("audit log", () => {
       expect(latest.summary).toContain("600222");
       expect(latest.detail).toEqual({ shortcodeBefore: "600111", shortcodeAfter: "600222" });
       expect(JSON.stringify(recorded)).not.toContain("a-consumer");
+    });
+
+    it("lists changes in the order they were made, not the order requests began", async () => {
+      /*
+       * Two people save the paybill. The one who started first waits for the
+       * other, so theirs is the change that stands, and it must read as the
+       * latest.
+       */
+      const ctx = await seed("alpha");
+      const change = (summary: string) => ({
+        schoolId: ctx.school.id,
+        action: "mpesa.settings_changed" as const,
+        entityType: "school",
+        summary,
+      });
+
+      await db.transaction(async (startedFirst) => {
+        await startedFirst.execute(sql`select now()`);
+        await db.transaction(startedSecond => recordAudit(startedSecond, change("made first")));
+        await recordAudit(startedFirst, change("made last"));
+      });
+
+      const recorded = await entries("alpha", ctx.admin, "mpesa.settings_changed");
+      expect(recorded.map(e => e.summary)).toEqual(["made last", "made first"]);
     });
 
     it("resolves the actor to a name, not an opaque id", async () => {

@@ -9,7 +9,7 @@ vi.mock("resend", () => ({
   },
 }));
 
-const mail = { to: "someone@example.test", subject: "Hello", body: "Open http://localhost/x?token=abc" };
+const mail = { to: "someone@example.test", subject: "Hello", body: "Open http://localhost/x?token=abc", idempotencyKey: "one-email" };
 
 async function sendEmailWith(settings: Record<string, string | undefined>) {
   vi.resetModules();
@@ -33,7 +33,10 @@ describe("sending an email", () => {
   it("goes out from the school's configured address", async () => {
     send.mockResolvedValue({ data: { id: "1" }, error: null });
     await sendEmailWith(PRODUCTION);
-    expect(send).toHaveBeenCalledWith({ from: "school@example.test", to: mail.to, subject: "Hello", text: mail.body });
+    expect(send).toHaveBeenCalledWith(
+      { from: "school@example.test", to: mail.to, subject: "Hello", text: mail.body },
+      { idempotencyKey: "one-email" },
+    );
   });
 
   it("reports a refusal without the address Resend quotes back", async () => {

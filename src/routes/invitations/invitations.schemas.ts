@@ -25,7 +25,7 @@ export const invitationSchema = toZodV4SchemaTyped(
     name: z.string(),
     role: staffRole,
     status: z.enum(["pending", "expired", "accepted", "revoked"]),
-    /** Whether the email went. `failed` means nobody has been told. */
+    /** The latest email. `failed`: it is not known to have gone, though an earlier one may have. */
     emailStatus: z.enum(["queued", "sent", "failed"]),
     expiresAt: z.string(),
     acceptedAt: z.string().nullable(),

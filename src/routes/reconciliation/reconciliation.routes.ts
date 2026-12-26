@@ -226,7 +226,7 @@ export const runMatcher = createRoute({
     "Worth running after the register changes: a child admitted late, or an "
     + "admission number corrected, turns yesterday's unmatched payments into "
     + "today's matches without anyone re-keying them. Only allocates what is "
-    + "unambiguous.\n\n"
+    + "unambiguous, and leaves a payment somebody reversed for a person.\n\n"
     + "Sweeps a bounded batch and returns a cursor. Pass it back as `after` to "
     + "continue — a queue deeper than one batch needs more than one call, and "
     + "the cursor is what stops each call re-examining the same unmatchable "

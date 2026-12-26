@@ -389,6 +389,49 @@ describe("messaging", () => {
       expect(rows.find(r => r.id === second.id)?.status).toBe("failed");
     });
 
+    it("settles a message when the last attempt fails before offering it", async () => {
+      const ctx = await seed("alpha");
+      const { batchId } = await (await post("/sms/fee-reminders", reminder, jsonHeaders("alpha", ctx.bursar))).json();
+      await db.update(outbox).set({ attempts: MAX_ATTEMPTS - 1 });
+
+      await drainOutbox({ handlers: {
+        "sms.send": async () => {
+          throw new Error("the database went away");
+        },
+      } });
+
+      expect((await batch(ctx, batchId)).byStatus).toEqual({ failed: 2 });
+    });
+
+    it.each([
+      { was: "sending", becomes: "unknown", attempts: MAX_ATTEMPTS },
+      { was: "sending", becomes: "unknown", attempts: MAX_ATTEMPTS - 1 },
+      { was: "queued", becomes: "failed", attempts: MAX_ATTEMPTS },
+      { was: "queued", becomes: "failed", attempts: MAX_ATTEMPTS - 1 },
+    ] as const)("keeps at it until a message left $was after $attempts attempts is settled", async ({ was, becomes, attempts }) => {
+      const ctx = await seed("alpha");
+      const { batchId } = await (await post("/sms/fee-reminders", reminder, jsonHeaders("alpha", ctx.bursar))).json();
+      await db.update(smsMessages).set({ status: was });
+      await db.update(outbox).set({ attempts });
+
+      // Nothing can be recorded about a message for as long as this lasts.
+      await pool.query("REVOKE UPDATE ON sms_messages FROM school_app");
+      try {
+        await drainOutbox();
+      }
+      finally {
+        await pool.query("GRANT UPDATE ON sms_messages TO school_app");
+      }
+      expect((await batch(ctx, batchId)).byStatus).toEqual({ [was]: 2 });
+
+      await makeDue();
+      await drainOutbox();
+
+      expect((await batch(ctx, batchId)).byStatus).toEqual({ [becomes]: 2 });
+      expect((await db.select().from(outbox)).map(row => row.status)).toEqual(["failed", "failed"]);
+      expect(sentSms).toHaveLength(0);
+    });
+
     it("says so once it stops trying", async () => {
       const ctx = await seed("alpha");
       const down = vi.spyOn(smsModule, "sendSms").mockImplementation(async () => {
