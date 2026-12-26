@@ -134,6 +134,12 @@ export const rateLimits = {
   /** Sign-in, sign-up, OTP. Brute force and account enumeration. */
   auth: () => rateLimit({ points: 10, duration: 60, keyPrefix: "auth" }),
 
+  /**
+   * Session checks. Generous, because a school shares one address and every
+   * open page asks; there is nothing here to guess, so it only stops a flood.
+   */
+  authRead: () => rateLimit({ points: 300, duration: 60, keyPrefix: "auth-read" }),
+
   /** STK push. Every call costs money and rings a real phone. */
   payment: () => rateLimit({ points: 5, duration: 300, keyPrefix: "pay" }),
 

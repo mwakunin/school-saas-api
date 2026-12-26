@@ -22,6 +22,26 @@ export const RESERVED_SUBDOMAINS = new Set([
   "assets",
 ]);
 
+/**
+ * The addresses schools sign in from, as a Better Auth origin pattern.
+ *
+ * Every school has its own subdomain, and so its own origin, which Better Auth
+ * refuses unless told about it: trusting only BETTER_AUTH_URL locks out every
+ * school. The protocol and port are the ones that URL uses, so `http://` is
+ * not trusted where the API is served over TLS.
+ *
+ * A pattern rather than a list of the schools on file: every name under the
+ * root domain is ours, by the same wildcard DNS and certificate that make the
+ * subdomains work at all.
+ *
+ * @param baseUrl where the API is served, e.g. `https://api.example.co.ke`
+ * @param rootDomain the domain schools are hosted under, e.g. `example.co.ke`
+ */
+export function schoolOriginPattern(baseUrl: string, rootDomain: string): string {
+  const { protocol, port } = new URL(baseUrl);
+  return `${protocol}//*.${rootDomain.trim().toLowerCase()}${port ? `:${port}` : ""}`;
+}
+
 /** A school subdomain: lowercase alphanumeric with internal hyphens. */
 const SUBDOMAIN_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 

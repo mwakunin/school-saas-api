@@ -4,11 +4,14 @@ import { jsonContent, jsonContentRequired } from "stoker/openapi/helpers";
 import { createErrorSchema, IdUUIDParamsSchema } from "stoker/openapi/schemas";
 
 import {
+  conflictSchema,
   forbiddenSchema,
+  idempotencyKeySchema,
   notFoundSchema,
   unauthorizedSchema,
 } from "@/lib/constants";
 import { requireMembershipRole } from "@/middlewares/auth";
+import { requireIdempotencyKey } from "@/middlewares/idempotency";
 
 import {
   addInvoiceLineSchema,
@@ -291,14 +294,22 @@ export const recordPayment = createRoute({
   description:
     "M-Pesa payments are not recorded here — they arrive through "
     + "reconciliation, so that the raw Daraja confirmation stays the source of "
-    + "truth and a mis-allocation is always reversible.",
-  middleware: [money],
-  request: { body: jsonContentRequired(recordPaymentSchema, "The receipt") },
+    + "truth and a mis-allocation is always reversible.\n\n"
+    + "Needs an `Idempotency-Key`: a double click and a second equal payment "
+    + "look the same, and only the caller knows which it is. Sent again with "
+    + "the same key, the payment is not recorded twice — the first answer comes "
+    + "back, marked `Idempotent-Replayed`.",
+  middleware: [money, requireIdempotencyKey()],
+  request: {
+    headers: idempotencyKeySchema,
+    body: jsonContentRequired(recordPaymentSchema, "The receipt"),
+  },
   responses: {
     [HttpStatusCodes.CREATED]: jsonContent(paymentSchema, "The payment"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(conflictSchema, "The Idempotency-Key was used for a different request"),
     [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
       createErrorSchema(recordPaymentSchema),
-      "Validation error, or the student or invoice belongs to another school",
+      "Validation error, no Idempotency-Key, or the student belongs to another school",
     ),
     ...errorResponses,
   },

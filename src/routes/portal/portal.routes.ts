@@ -61,11 +61,16 @@ export const claim = createRoute({
     + "school recorded for you. Verified, because an unverified identifier "
     + "would let anyone who knows a parent's number read their child's marks. "
     + "A parent whose details differ from the school's records is linked by "
-    + "the office instead — see `POST /guardians/{id}/link`.",
+    + "the office instead — see `POST /guardians/{id}/link`. So is one whose "
+    + "access the school has ended: claiming does not restore it.",
   middleware: [requireAuth],
   responses: {
     [HttpStatusCodes.OK]: jsonContent(claimResultSchema, "What was linked"),
     ...errorResponses,
+    [HttpStatusCodes.FORBIDDEN]: jsonContent(
+      forbiddenSchema,
+      "The school ended this account's access",
+    ),
   },
 });
 

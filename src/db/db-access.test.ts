@@ -55,7 +55,7 @@ const OWNER_ALLOWLIST = new Map([
  */
 const APP_DB_ALLOWLIST = new Map([
   ["db/index.ts", "defines it"],
-  ["middlewares/tenant.ts", "opens the tenant transaction"],
+  ["db/tenant-transaction.ts", "opens every tenant transaction"],
 ]);
 
 /**

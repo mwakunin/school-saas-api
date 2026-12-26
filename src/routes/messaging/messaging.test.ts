@@ -1,10 +1,10 @@
 import { eq } from "drizzle-orm";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
-import db from "@/db";
+import db, { appPool } from "@/db";
 import {
   enrollments,
   guardians,
@@ -32,8 +32,13 @@ import {
  * left out have to be visible, and a parent with two guardians linked must not
  * be billed for twice.
  */
+/** A fresh idempotency key per call: each one is its own act, never a retry. */
 function jsonHeaders(subdomain: string, user: TestUser) {
-  return { "content-type": "application/json", ...tenantHeaders(subdomain, user) };
+  return {
+    "content-type": "application/json",
+    "idempotency-key": crypto.randomUUID(),
+    ...tenantHeaders(subdomain, user),
+  };
 }
 
 function post(path: string, body: unknown, headers: Record<string, string>) {
@@ -220,6 +225,129 @@ describe("messaging", () => {
         admissionNumber: "2026/002",
         reason: "no_balance",
       });
+    });
+  });
+
+  describe("a send that is cut short, or repeated", () => {
+    let release = () => {};
+    afterEach(() => {
+      // Even when the test failed: a send left waiting would hold up the next one.
+      release();
+      vi.restoreAllMocks();
+    });
+
+    const reminder = { minBalanceCents: 0, dryRun: false };
+
+    it("has every message on record before the first one leaves", async () => {
+      const ctx = await seed("alpha");
+      const seenAtEachSend: Array<{ recorded: number; busy: number }> = [];
+
+      // Read from another connection, which is what survives if this process
+      // dies: it sees only what was committed.
+      vi.spyOn(smsModule, "sendSms").mockImplementation(async ({ to }) => {
+        const rows = await db.select().from(smsMessages);
+        seenAtEachSend.push({
+          recorded: rows.length,
+          busy: appPool.totalCount - appPool.idleCount,
+        });
+        return { to, providerMessageId: "id", accepted: true, costCents: 80, reason: null };
+      });
+
+      await post("/sms/fee-reminders", reminder, jsonHeaders("alpha", ctx.bursar));
+
+      /*
+       * The rows used to be written in the request's own transaction, so none
+       * was visible until every family had been texted. A crash, or a deploy,
+       * halfway through took the record of who had been reached with it.
+       *
+       * And no connection is held while the provider is waited on: a pool of
+       * ten would otherwise be ten sends away from stopping the API.
+       */
+      expect(seenAtEachSend).toEqual([
+        { recorded: 2, busy: 0 },
+        { recorded: 2, busy: 0 },
+      ]);
+    });
+
+    it("keeps each family's outcome as it happens", async () => {
+      const ctx = await seed("alpha");
+      const statuses: string[][] = [];
+
+      vi.spyOn(smsModule, "sendSms").mockImplementation(async ({ to }) => {
+        const rows = await db.select().from(smsMessages);
+        statuses.push(rows.map(r => r.status).sort());
+        return { to, providerMessageId: "id", accepted: true, costCents: 80, reason: null };
+      });
+
+      await post("/sms/fee-reminders", reminder, jsonHeaders("alpha", ctx.bursar));
+
+      expect(statuses).toEqual([["queued", "queued"], ["queued", "sent"]]);
+    });
+
+    it("texts nobody twice when the same send is repeated", async () => {
+      const ctx = await seed("alpha");
+      const headers = jsonHeaders("alpha", ctx.bursar);
+
+      const first = await (await post("/sms/fee-reminders", reminder, headers)).json();
+      const again = await (await post("/sms/fee-reminders", reminder, headers)).json();
+
+      expect(first).toMatchObject({ sent: 2, pending: 0 });
+      expect(again).toEqual(first);
+      expect(sentSms).toHaveLength(2);
+      expect(await db.select().from(smsMessages)).toHaveLength(2);
+    });
+
+    it("answers a repeat that arrives while the first is still sending", async () => {
+      const ctx = await seed("alpha");
+      const headers = jsonHeaders("alpha", ctx.bursar);
+
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let started = () => {};
+      const sending = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      const spy = vi.spyOn(smsModule, "sendSms").mockImplementation(async ({ to }) => {
+        started();
+        await held;
+        return { to, providerMessageId: "id", accepted: true, costCents: 80, reason: null };
+      });
+
+      const first = Promise.resolve(post("/sms/fee-reminders", reminder, headers));
+      await sending;
+      const repeat = await (await post("/sms/fee-reminders", reminder, headers)).json();
+
+      // The bursar's browser gave up and tried again. It is told the batch is
+      // on its way, not sent off to text everybody a second time.
+      expect(repeat).toMatchObject({ recipients: 2, sent: 0, failed: 0, pending: 2 });
+
+      release();
+      const done = await (await first).json();
+      expect(done).toMatchObject({ batchId: repeat.batchId, sent: 2, pending: 0 });
+      expect(spy).toHaveBeenCalledTimes(2);
+    });
+
+    it("will not send without a key, but will preview without one", async () => {
+      const ctx = await seed("alpha");
+      const { "idempotency-key": _fresh, ...headers } = jsonHeaders("alpha", ctx.bursar);
+
+      const refused = await post("/sms/fee-reminders", reminder, headers);
+      expect(refused.status).toBe(422);
+      expect(sentSms).toHaveLength(0);
+
+      const preview = await post("/sms/fee-reminders", { minBalanceCents: 0 }, headers);
+      expect(preview.status).toBe(200);
+    });
+
+    it("lets a preview and the send that follows it share a key", async () => {
+      const ctx = await seed("alpha");
+      const headers = jsonHeaders("alpha", ctx.bursar);
+
+      await post("/sms/fee-reminders", { minBalanceCents: 0 }, headers);
+      const result = await (await post("/sms/fee-reminders", reminder, headers)).json();
+
+      expect(result.sent).toBe(2);
     });
   });
 

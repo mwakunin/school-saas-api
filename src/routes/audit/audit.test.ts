@@ -25,8 +25,13 @@ import {
  * action it describes, and nobody — including the application — can go back
  * and change it afterwards.
  */
+/** A fresh idempotency key per call: each one is its own act, never a retry. */
 function jsonHeaders(subdomain: string, user: TestUser) {
-  return { "content-type": "application/json", ...tenantHeaders(subdomain, user) };
+  return {
+    "content-type": "application/json",
+    "idempotency-key": crypto.randomUUID(),
+    ...tenantHeaders(subdomain, user),
+  };
 }
 
 function post(path: string, body: unknown, headers: Record<string, string>) {

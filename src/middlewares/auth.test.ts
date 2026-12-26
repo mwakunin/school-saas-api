@@ -1,4 +1,5 @@
 import { createRoute, z } from "@hono/zod-openapi";
+import { betterAuth } from "better-auth";
 import { eq } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import { jsonContent } from "stoker/openapi/helpers";
@@ -6,7 +7,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import db from "@/db";
 import { user } from "@/db/schema";
-import { activeAuthMethods, googleEnabled, phoneOtpEnabled } from "@/lib/auth";
+import { activeAuthMethods, auth, googleEnabled, phoneOtpEnabled } from "@/lib/auth";
 import { forbiddenSchema, unauthorizedSchema } from "@/lib/constants";
 import { createRouter, createTestApp } from "@/lib/create-app";
 import { emailEnabled } from "@/lib/email";
@@ -220,5 +221,60 @@ describe("email ownership", () => {
     // Better Auth's requireLocalEmailVerified defaults to true, which is what
     // stops pre-registration turning into account takeover once Google is on.
     expect(googleEnabled).toBe(false);
+  });
+});
+
+/**
+ * Which addresses a browser may sign in from.
+ *
+ * Every school signs in at its own subdomain, so a list holding only
+ * BETTER_AUTH_URL refuses all of them. Nothing else in this suite can see
+ * that: Better Auth turns its origin check off whenever NODE_ENV is `test`.
+ * This instance is the real configuration with the check turned back on.
+ */
+describe("origins a browser may sign in from", () => {
+  const checked = betterAuth({
+    ...auth.options,
+    advanced: { disableOriginCheck: false },
+  });
+
+  beforeEach(async () => {
+    await resetDb();
+  });
+
+  async function signInFrom(origin: string) {
+    const email = nextEmail();
+    await signUpWithEmail(email, "correct-horse-battery");
+
+    return checked.handler(new Request("http://localhost:9999/api/auth/sign-in/email", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin,
+        // A returning browser: Better Auth checks the origin of any request with a cookie.
+        "cookie": "seen=1",
+      },
+      body: JSON.stringify({ email, password: "correct-horse-battery" }),
+    }));
+  }
+
+  it("lets a school's staff in at the school's own address", async () => {
+    expect((await signInFrom("http://stmarys.localhost:9999")).status).toBe(200);
+  });
+
+  it("still lets the base address in", async () => {
+    expect((await signInFrom("http://localhost:9999")).status).toBe(200);
+  });
+
+  it.each([
+    ["another site", "http://evil.test:9999"],
+    ["a site whose name starts with ours", "http://stmarys.localhost.evil.test:9999"],
+    ["a site whose name ends with ours", "http://evil-localhost:9999"],
+    ["the right name over another protocol", "https://stmarys.localhost:9999"],
+    ["the right name on another port", "http://stmarys.localhost:1234"],
+  ])("refuses %s", async (_name, origin) => {
+    const res = await signInFrom(origin);
+    expect(res.status).toBe(403);
+    expect((await res.json()).code).toBe("INVALID_ORIGIN");
   });
 });

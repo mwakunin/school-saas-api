@@ -3,8 +3,15 @@ import * as HttpStatusCodes from "stoker/http-status-codes";
 import { jsonContent, jsonContentRequired } from "stoker/openapi/helpers";
 import { createErrorSchema } from "stoker/openapi/schemas";
 
-import { forbiddenSchema, notFoundSchema, unauthorizedSchema } from "@/lib/constants";
+import {
+  conflictSchema,
+  forbiddenSchema,
+  notFoundSchema,
+  optionalIdempotencyKeySchema,
+  unauthorizedSchema,
+} from "@/lib/constants";
 import { requireMembershipRole } from "@/middlewares/auth";
+import { requireIdempotencyKey } from "@/middlewares/idempotency";
 
 import {
   broadcastResultSchema,
@@ -28,6 +35,11 @@ const adminOnly = requireMembershipRole("admin");
 const money = requireMembershipRole("admin", "bursar");
 const anyStaff = requireMembershipRole("admin", "bursar", "teacher");
 
+/** A real send needs a key, so a retry texts nobody twice. A preview does not. */
+const sendsOnce = requireIdempotencyKey(
+  body => (body as { dryRun?: unknown } | undefined)?.dryRun === false,
+);
+
 const errorResponses = {
   [HttpStatusCodes.UNAUTHORIZED]: jsonContent(unauthorizedSchema, "Not signed in"),
   [HttpStatusCodes.FORBIDDEN]: jsonContent(forbiddenSchema, "Wrong role at this school"),
@@ -44,13 +56,17 @@ export const resultsNotice = createRoute({
     + "**Defaults to a dry run**: it answers with the recipients, the wording "
     + "and the cost, and sends nothing until `dryRun` is false. Four hundred "
     + "delivered messages cannot be recalled, so the safe call is the default.",
-  middleware: [adminOnly],
-  request: { body: jsonContentRequired(resultsNoticeSchema, "Who, and what to say") },
+  middleware: [adminOnly, sendsOnce],
+  request: {
+    headers: optionalIdempotencyKeySchema,
+    body: jsonContentRequired(resultsNoticeSchema, "Who, and what to say"),
+  },
   responses: {
     [HttpStatusCodes.OK]: jsonContent(broadcastResultSchema, "What was, or would be, sent"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(conflictSchema, "The Idempotency-Key was used for a different request"),
     [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
       createErrorSchema(resultsNoticeSchema),
-      "Validation error",
+      "Validation error, or a send with no Idempotency-Key",
     ),
     ...errorResponses,
   },
@@ -68,13 +84,17 @@ export const feeReminders = createRoute({
     + "balance is the whole account across every term, not this term alone: a "
     + "family two terms behind should not be chased for the newest slice of "
     + "it. Dry run by default.",
-  middleware: [money],
-  request: { body: jsonContentRequired(feeReminderSchema, "Who, and what to say") },
+  middleware: [money, sendsOnce],
+  request: {
+    headers: optionalIdempotencyKeySchema,
+    body: jsonContentRequired(feeReminderSchema, "Who, and what to say"),
+  },
   responses: {
     [HttpStatusCodes.OK]: jsonContent(broadcastResultSchema, "What was, or would be, sent"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(conflictSchema, "The Idempotency-Key was used for a different request"),
     [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
       createErrorSchema(feeReminderSchema),
-      "Validation error",
+      "Validation error, or a send with no Idempotency-Key",
     ),
     ...errorResponses,
   },

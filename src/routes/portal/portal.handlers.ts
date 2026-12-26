@@ -73,6 +73,31 @@ export const claim: TenantRouteHandler<ClaimRoute> = async (c) => {
   const userId = c.var.user!.id;
 
   /*
+   * Access the school has ended stays ended.
+   *
+   * Claiming proves who somebody is, which a head who revoked them already
+   * knew. If it also switched the membership back on, a revocation — a custody
+   * order, an estranged relative — would last until that person next opened
+   * the page. Only the office gives it back: `POST /guardians/{id}/link`, or
+   * `PATCH /memberships/{id}`.
+   */
+  const [ended] = await db
+    .select({ id: memberships.id })
+    .from(memberships)
+    .where(and(
+      eq(memberships.userId, userId),
+      eq(memberships.role, "guardian"),
+      eq(memberships.isActive, false),
+    ));
+
+  if (ended) {
+    return c.json(
+      { message: "Your access to this school's portal has been ended. Please contact the school office." },
+      HttpStatusCodes.FORBIDDEN,
+    );
+  }
+
+  /*
    * Read from the row, not from the session.
    *
    * What matters here is whether an identifier is VERIFIED, and that is a
@@ -174,18 +199,16 @@ export const claim: TenantRouteHandler<ClaimRoute> = async (c) => {
    *
    * Without it a parent who claims successfully still cannot read anything:
    * every other portal route is behind `withMembership`, and nothing else in
-   * the product would ever grant them the role. Reactivating rather than
-   * inserting blindly, so a previously revoked parent who claims again is
-   * restored rather than colliding with their own old row.
+   * the product would ever grant them the role.
+   *
+   * An existing row is left exactly as it is: already active, or revoked in
+   * the moment since the check above, which must win.
    */
   if (claimed.length > 0 || alreadyLinked > 0) {
     await db
       .insert(memberships)
       .values({ userId, schoolId: c.var.school.id, role: "guardian" })
-      .onConflictDoUpdate({
-        target: [memberships.userId, memberships.schoolId, memberships.role],
-        set: { isActive: true },
-      });
+      .onConflictDoNothing();
   }
 
   const children = await childrenOf(db, userId);

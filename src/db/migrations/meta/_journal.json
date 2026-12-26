@@ -127,6 +127,20 @@
       "when": 1793809887872,
       "tag": "0017_auth_role",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1798286385739,
+      "tag": "0018_idempotent_requests",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1798291265767,
+      "tag": "0019_drop_account_issuer",
+      "breakpoints": true
     }
   ]
 }
