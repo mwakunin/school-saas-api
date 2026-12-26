@@ -240,6 +240,57 @@ describe("m-Pesa C2B webhook", () => {
       expect(row.schoolId).not.toBe(alpha.school.id);
     });
 
+    it("keeps payments to the school's earlier paybill in the queue", async () => {
+      /*
+       * Safaricom goes on sending the old number's payments to the same token,
+       * and parents go on paying it for weeks. Set aside, that money is real
+       * and is in no queue anyone reads.
+       */
+      const { school, token } = await withPaybill("alpha");
+      await post(`/webhooks/mpesa/c2b/${token}/confirmation`, CONFIRMATION);
+
+      await db
+        .update(schools)
+        .set({ mpesaShortcode: "700111" })
+        .where(eq(schools.id, school.id));
+
+      const res = await post(`/webhooks/mpesa/c2b/${token}/confirmation`, {
+        ...CONFIRMATION,
+        TransID: "RKTQDM7W6T",
+      });
+
+      expect(res.status).toBe(200);
+      const [late] = await db
+        .select()
+        .from(mpesaTransactions)
+        .where(eq(mpesaTransactions.transactionId, "RKTQDM7W6T"));
+      expect(late).toMatchObject({ status: "unmatched", statusReason: null });
+    });
+
+    it("is not talked into a number by a payment it already set aside", async () => {
+      // 700111 is a number another school is really paid on.
+      const beta = await withPaybill("beta", "700111");
+      await post(`/webhooks/mpesa/c2b/${beta.token}/confirmation`, {
+        ...CONFIRMATION,
+        BusinessShortCode: "700111",
+      });
+
+      const { school, token } = await withPaybill("alpha");
+      for (const TransID of ["RKTQDM7W6T", "RKTQDM7W6U"]) {
+        await post(`/webhooks/mpesa/c2b/${token}/confirmation`, {
+          ...CONFIRMATION,
+          TransID,
+          BusinessShortCode: "700111",
+        });
+      }
+
+      const rows = await db
+        .select({ status: mpesaTransactions.status })
+        .from(mpesaTransactions)
+        .where(eq(mpesaTransactions.schoolId, school.id));
+      expect(rows).toEqual([{ status: "rejected" }, { status: "rejected" }]);
+    });
+
     it("rejects a payload claiming another school's shortcode", async () => {
       const { school, token } = await withPaybill("alpha", "600638");
 
