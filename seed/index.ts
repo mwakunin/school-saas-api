@@ -78,16 +78,21 @@ export async function seedDemo(): Promise<SeedSummary> {
   log("students, guardians and enrolments");
   const register = await seedStudents(ctx);
 
+  // Nobody the demo parent has a child with, or the parent would be missing a card.
+  const shown = new Set([
+    ctx.streams.find(s => s.sequence === 4 && s.name === "Blue")!.id,
+    ...register.siblingGroups.flatMap(g => g.pupils.map(p => p.streamId)),
+  ]);
+  const waiting = ctx.streams.find(s => !shown.has(s.id))!;
+
   log(`history for two finished terms (${register.pupils.length} pupils)`);
   const history = await seedHistory(ctx, curriculum, register, {
     // Report cards for the class the demo teacher teaches, plus the classes
     // the demo parent's children are in — the three screens anybody will
     // actually open. Finalising all fifteen classes would treble the runtime
     // to produce documents nobody in the room will look at.
-    reportCardStreamIds: new Set([
-      ctx.streams.find(s => s.sequence === 4 && s.name === "Blue")!.id,
-      ...register.siblingGroups.flatMap(g => g.pupils.map(p => p.streamId)),
-    ]),
+    reportCardStreamIds: shown,
+    waitingStreamId: waiting.id,
   });
 
   log("fees, invoices and the M-Pesa queue");
@@ -162,6 +167,10 @@ export async function seedDemo(): Promise<SeedSummary> {
       `  report cards. The unpublished exam above is not there. Publish it,`,
       `  recompute, and refresh: now it is. That is the whole gate, from both`,
       `  sides, in one minute.`,
+      ``,
+      `As the head, open the report cards of Grade ${waiting.sequence} ${waiting.name}, last term. The class teacher`,
+      `  has written most of the comments and the head none. Write one, save, and`,
+      `  let the parents see them.`,
       ``,
       `As the head, open a report card from last term. Positions and levels are frozen`,
       `  into it — change a mark behind it and reprint: the document does not move.`,
