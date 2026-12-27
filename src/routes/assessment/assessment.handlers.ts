@@ -1,10 +1,9 @@
 import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, sql } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
 import type { AppDb } from "@/db";
-import type { CertificateSnapshot, ReportCardSnapshot } from "@/lib/assessment";
+import type { CertificateSnapshot } from "@/lib/assessment";
 import type { TenantRouteHandler } from "@/lib/types";
 
 import {
@@ -27,7 +26,8 @@ import { recordAudit } from "@/lib/audit";
 import { todayInBusinessZone } from "@/lib/dates";
 import { isForeignKeyViolation, isUniqueViolation } from "@/lib/db-errors";
 import { sendPdf } from "@/lib/pdf";
-import { certificateDocument, classReportCardsDocument, reportCardDocument, schoolHeading } from "@/lib/printed-documents";
+import { certificateDocument, classReportCardsDocument, LEVELS, reportCardDocument, schoolHeading } from "@/lib/printed-documents";
+import { outdatedCards, reportCardsNow, resultsAtRest } from "@/lib/report-cards";
 import { mintVerificationCode, qrSvgFor, verificationUrlFor } from "@/lib/verification";
 
 import type {
@@ -48,6 +48,7 @@ import type {
   MeritListRoute,
   PublishAssessmentRoute,
   ReleaseReportCardRoute,
+  RemakeReportCardRoute,
   SaveScoresRoute,
   UnpublishAssessmentRoute,
   UpdateAssessmentRoute,
@@ -63,6 +64,13 @@ function fieldError(path: string[], message: string) {
       name: "ZodError",
     },
   };
+}
+
+/** A mark as a person would say it: "45", "Meeting expectation", "absent". */
+function markInWords({ rawScore, level, isAbsent }: Pick<typeof assessmentScores.$inferSelect, "rawScore" | "level" | "isAbsent">) {
+  if (isAbsent)
+    return "absent";
+  return [rawScore && String(Number(rawScore)), level && LEVELS[level]].filter(Boolean).join(", ") || "no mark";
 }
 
 async function assessmentDetail(db: AppDb, id: string) {
@@ -232,10 +240,16 @@ export const saveScores: TenantRouteHandler<SaveScoresRoute> = async (c) => {
    * the request rather than the end of the block below.
    */
   const [assessment] = await db
-    .select({ publishedAt: assessments.publishedAt, maxScore: assessments.maxScore })
+    .select({
+      publishedAt: assessments.publishedAt,
+      maxScore: assessments.maxScore,
+      title: assessments.title,
+      learningArea: learningAreas.name,
+    })
     .from(assessments)
+    .innerJoin(learningAreas, eq(assessments.learningAreaId, learningAreas.id))
     .where(eq(assessments.id, id))
-    .for("update");
+    .for("update", { of: assessments });
 
   if (!assessment) {
     return c.json(
@@ -286,9 +300,8 @@ export const saveScores: TenantRouteHandler<SaveScoresRoute> = async (c) => {
    * behaviour (the last value entered is the one saved) and makes the
    * duplicate a non-event rather than a 500.
    */
-  const deduped = new Map<string, typeof scores[number]>();
-  for (const entry of scores)
-    deduped.set(`${entry.enrollmentId}:${entry.competencyId ?? ""}`, entry);
+  const boxOf = (of: { enrollmentId: string; competencyId?: string | null }) => `${of.enrollmentId}:${of.competencyId ?? ""}`;
+  const deduped = new Map(scores.map(entry => [boxOf(entry), entry]));
 
   const rows = [...deduped.values()].map(entry => ({
     schoolId: c.var.school.id,
@@ -302,7 +315,31 @@ export const saveScores: TenantRouteHandler<SaveScoresRoute> = async (c) => {
     enteredBy: c.var.user!.id,
   }));
 
-  let updated = 0;
+  /*
+   * What was there before, for the history to say what each mark was.
+   *
+   * Nothing else can change a mark in between: every write to them comes
+   * through here, and the lock above is on the assessment they belong to.
+   */
+  const mark = {
+    id: assessmentScores.id,
+    enrollmentId: assessmentScores.enrollmentId,
+    competencyId: assessmentScores.competencyId,
+    rawScore: assessmentScores.rawScore,
+    level: assessmentScores.level,
+    isAbsent: assessmentScores.isAbsent,
+    comment: assessmentScores.comment,
+  };
+  const previous = await db
+    .select(mark)
+    .from(assessmentScores)
+    .where(and(
+      eq(assessmentScores.assessmentId, id),
+      inArray(assessmentScores.enrollmentId, rows.map(row => row.enrollmentId)),
+    ));
+  const before = new Map(previous.map(row => [boxOf(row), row]));
+
+  let written: typeof previous;
 
   try {
     /*
@@ -312,43 +349,34 @@ export const saveScores: TenantRouteHandler<SaveScoresRoute> = async (c) => {
      * which rows landed, and re-entering the lot risks doubling the ones that
      * did. All or nothing, and re-submitting is safe.
      */
-    await db.transaction(async (tx) => {
-      const written = await tx
-        .insert(assessmentScores)
-        .values(rows)
-        .onConflictDoUpdate({
-          // Matches the NULLS NOT DISTINCT unique, so re-submitting the grid
-          // corrects rather than duplicates — including on the percentage
-          // path, where the competency is null.
-          target: [
-            assessmentScores.assessmentId,
-            assessmentScores.enrollmentId,
-            assessmentScores.competencyId,
-          ],
-          set: {
-            rawScore: sql`excluded.raw_score`,
-            level: sql`excluded.level`,
-            isAbsent: sql`excluded.is_absent`,
-            comment: sql`excluded.comment`,
-            enteredBy: sql`excluded.entered_by`,
-            enteredAt: new Date(),
-          },
-        })
-        .returning({
-          /*
-           * The genuine insert-versus-update signal.
-           *
-           * An upsert returns a row either way, so counting returned rows made
-           * `updated` always equal `saved` — the field claimed to say how many
-           * marks were CORRECTED and in fact said how many were submitted. A
-           * non-zero `xmax` means this tuple replaced an existing version,
-           * which is the only thing that actually distinguishes them.
-           */
-          wasUpdate: sql<boolean>`(xmax <> 0)`,
-        });
-
-      updated = written.filter(r => r.wasUpdate).length;
-    });
+    written = await db.transaction(tx => tx
+      .insert(assessmentScores)
+      .values(rows)
+      .onConflictDoUpdate({
+        // Matches the NULLS NOT DISTINCT unique, so re-submitting the grid
+        // corrects rather than duplicates — including on the percentage
+        // path, where the competency is null.
+        target: [
+          assessmentScores.assessmentId,
+          assessmentScores.enrollmentId,
+          assessmentScores.competencyId,
+        ],
+        set: {
+          rawScore: sql`excluded.raw_score`,
+          level: sql`excluded.level`,
+          isAbsent: sql`excluded.is_absent`,
+          comment: sql`excluded.comment`,
+          enteredBy: sql`excluded.entered_by`,
+          enteredAt: new Date(),
+        },
+        // A mark sent again as it is stays the mark of whoever entered it, and
+        // is no correction. Such a row does not come back from the statement.
+        setWhere: sql`
+          (${assessmentScores.rawScore}, ${assessmentScores.level}, ${assessmentScores.isAbsent}, ${assessmentScores.comment})
+          IS DISTINCT FROM (excluded.raw_score, excluded.level, excluded.is_absent, excluded.comment)
+        `,
+      })
+      .returning(mark));
   }
   catch (err) {
     if (isForeignKeyViolation(err)) {
@@ -369,17 +397,61 @@ export const saveScores: TenantRouteHandler<SaveScoresRoute> = async (c) => {
     throw err;
   }
 
-  await recordAudit(db, {
-    schoolId: c.var.school.id,
-    actorId: c.var.user!.id,
-    action: "marks.saved",
-    entityType: "assessment",
-    entityId: id,
-    summary: `Entered ${rows.length} marks, ${updated} of them corrections`,
-    detail: { submitted: scores.length, deduped: rows.length, updated },
-  });
+  const corrected = written.filter(row => before.has(boxOf(row)));
+  const entered = written.length - corrected.length;
+  const where = `in "${assessment.title}", ${assessment.learningArea}`;
 
-  return c.json({ saved: scores.length, updated }, HttpStatusCodes.OK);
+  if (entered > 0) {
+    await recordAudit(db, {
+      schoolId: c.var.school.id,
+      actorId: c.var.user!.id,
+      action: "marks.saved",
+      entityType: "assessment",
+      entityId: id,
+      summary: `Entered ${entered} ${entered === 1 ? "mark" : "marks"} ${where}`,
+      detail: { entered },
+    });
+  }
+
+  /*
+   * One entry for each mark that changed, with what it was.
+   *
+   * "3 of them corrections" tells a head that something moved and not what.
+   * The question a parent brings is about one child, so each entry is that
+   * child's, and asking for a mark's id gives everything it has ever been.
+   */
+  if (corrected.length > 0) {
+    const titles = new Map((await db
+      .select({ id: competencies.id, title: competencies.title })
+      .from(competencies)
+      .where(inArray(competencies.id, corrected.flatMap(row => row.competencyId ?? [])))
+    ).map(row => [row.id, row.title]));
+
+    await recordAudit(db, corrected.map((now) => {
+      const old = before.get(boxOf(now))!;
+      const [from, to] = [markInWords(old), markInWords(now)];
+      const what = now.competencyId ? `"${titles.get(now.competencyId)}"` : "a mark";
+      return {
+        schoolId: c.var.school.id,
+        actorId: c.var.user!.id,
+        action: "mark.changed" as const,
+        entityType: "assessment_score",
+        entityId: now.id,
+        summary: from === to
+          ? `Changed the comment on ${what} ${where}`
+          : `Changed ${what} from ${from} to ${to} ${where}`,
+        detail: {
+          assessmentId: id,
+          enrollmentId: now.enrollmentId,
+          competencyId: now.competencyId,
+          from: { rawScore: old.rawScore, level: old.level, isAbsent: old.isAbsent, comment: old.comment },
+          to: { rawScore: now.rawScore, level: now.level, isAbsent: now.isAbsent, comment: now.comment },
+        },
+      };
+    }));
+  }
+
+  return c.json({ saved: scores.length, updated: corrected.length }, HttpStatusCodes.OK);
 };
 
 export const publishAssessment: TenantRouteHandler<PublishAssessmentRoute> = async (c) => {
@@ -477,12 +549,16 @@ export const unpublishAssessment: TenantRouteHandler<UnpublishAssessmentRoute> =
    * same rule `computeTermResults` already follows when it clears results
    * nothing stands behind.
    */
-  await db
+  const { rowCount: cleared } = await db
     .delete(termResults)
     .where(and(
       eq(termResults.termId, withdrawn.termId),
       eq(termResults.learningAreaId, withdrawn.learningAreaId),
     ));
+
+  // Until somebody recomputes, no report card is made or released without them.
+  if (cleared)
+    await db.update(terms).set({ resultsClearedAt: new Date() }).where(eq(terms.id, withdrawn.termId));
 
   /*
    * Withdrawing is the one worth logging most.
@@ -568,36 +644,16 @@ export const listTermResults: TenantRouteHandler<ListTermResultsRoute> = async (
 // Report cards
 // ---------------------------------------------------------------------------
 
+const WITH_THE_PARENTS = "The parents have this report card already, so it cannot be changed";
+const NO_RESULTS = "Nothing has been computed for this child in this term yet";
+const RESULTS_DUE = "Marking was opened again, so some of this term's results are missing. Work out the results again first.";
+
 export const finaliseReportCard: TenantRouteHandler<FinaliseReportCardRoute> = async (c) => {
   const body = c.req.valid("json");
   const db = c.var.db;
 
-  const [context] = await db
-    .select({
-      enrollmentId: enrollments.id,
-      studentId: students.id,
-      admissionNumber: students.admissionNumber,
-      givenName: students.givenName,
-      familyName: students.familyName,
-      streamId: streams.id,
-      streamName: streams.name,
-      gradeLevelName: gradeLevels.name,
-    })
-    .from(enrollments)
-    .innerJoin(students, eq(enrollments.studentId, students.id))
-    .innerJoin(streams, eq(enrollments.streamId, streams.id))
-    .innerJoin(gradeLevels, eq(streams.gradeLevelId, gradeLevels.id))
-    .where(eq(enrollments.id, body.enrollmentId));
-
-  if (!context) {
-    return c.json(
-      fieldError(["enrollmentId"], "No such enrolment at this school"),
-      HttpStatusCodes.UNPROCESSABLE_ENTITY,
-    );
-  }
-
   const [term] = await db
-    .select()
+    .select({ number: terms.number })
     .from(terms)
     .where(eq(terms.id, body.termId));
 
@@ -608,132 +664,17 @@ export const finaliseReportCard: TenantRouteHandler<FinaliseReportCardRoute> = a
     );
   }
 
-  const results = await db
-    .select({
-      learningAreaId: termResults.learningAreaId,
-      learningAreaName: learningAreas.name,
-      sequence: learningAreas.sequence,
-      meanScore: termResults.meanScore,
-      overallLevel: termResults.overallLevel,
-      levelReduction: termResults.levelReduction,
-      streamPosition: termResults.streamPosition,
-      gradePosition: termResults.gradePosition,
-      outOf: termResults.outOf,
-    })
-    .from(termResults)
-    .innerJoin(learningAreas, eq(termResults.learningAreaId, learningAreas.id))
-    .where(and(
-      eq(termResults.enrollmentId, body.enrollmentId),
-      eq(termResults.termId, body.termId),
-    ))
-    .orderBy(asc(learningAreas.sequence));
+  if (!await resultsAtRest(db, body.termId))
+    return c.json(fieldError(["termId"], RESULTS_DUE), HttpStatusCodes.UNPROCESSABLE_ENTITY);
 
-  if (results.length === 0) {
+  const [snapshot] = (await reportCardsNow(db, c.var.school.id, body.termId, [body.enrollmentId])).values();
+
+  if (!snapshot) {
     return c.json(
-      fieldError(
-        ["enrollmentId"],
-        "Nothing has been computed for this child in this term yet",
-      ),
+      fieldError(["enrollmentId"], snapshot === null ? NO_RESULTS : "No such enrolment at this school"),
       HttpStatusCodes.UNPROCESSABLE_ENTITY,
     );
   }
-
-  const [school] = await db
-    .select({ showsPositions: schools.showsPositions })
-    .from(schools)
-    .limit(1);
-
-  // The per-sub-strand breakdown, which is the BODY of a CBE report card —
-  // the mean and the position are the summary strip above it.
-  const strand = alias(competencies, "strand");
-  const breakdown = await db
-    .select({
-      learningAreaId: assessments.learningAreaId,
-      competencyId: assessmentScores.competencyId,
-      title: competencies.title,
-      code: competencies.code,
-      level: assessmentScores.level,
-    })
-    .from(assessmentScores)
-    .innerJoin(assessments, eq(assessmentScores.assessmentId, assessments.id))
-    .innerJoin(competencies, eq(assessmentScores.competencyId, competencies.id))
-    .leftJoin(strand, eq(competencies.parentId, strand.id))
-    .where(and(
-      eq(assessmentScores.enrollmentId, body.enrollmentId),
-      eq(assessments.termId, body.termId),
-      isNotNull(assessments.publishedAt),
-      isNotNull(assessmentScores.level),
-    ))
-    // Strand by strand, since a sub-strand's own sequence starts again in each.
-    // Two with the same sequence go by title, as they do in the curriculum.
-    .orderBy(
-      asc(sql`coalesce(${strand.sequence}, ${competencies.sequence})`),
-      asc(sql`coalesce(${strand.title}, ${competencies.title})`),
-      asc(strand.id),
-      asc(competencies.sequence),
-      asc(competencies.title),
-    );
-
-  const byArea = new Map<string, typeof breakdown>();
-  for (const row of breakdown) {
-    const list = byArea.get(row.learningAreaId) ?? [];
-    list.push(row);
-    byArea.set(row.learningAreaId, list);
-  }
-
-  const snapshot: ReportCardSnapshot = {
-    school: await schoolHeading(db, c.var.school.id),
-    student: {
-      id: context.studentId,
-      admissionNumber: context.admissionNumber,
-      name: `${context.givenName} ${context.familyName}`,
-    },
-    class: {
-      streamId: context.streamId,
-      streamName: context.streamName,
-      gradeLevelName: context.gradeLevelName,
-    },
-    term: {
-      id: term.id,
-      number: term.number,
-      startsOn: term.startsOn,
-      endsOn: term.endsOn,
-    },
-    showsPositions: school?.showsPositions ?? true,
-    /*
-     * The rule that actually produced these levels, read from the results
-     * rather than assumed.
-     *
-     * Hardcoding the default meant a school computing with `lowest` got a
-     * frozen document claiming `mode_ties_low` — the snapshot would have
-     * misdescribed its own contents, which is worse than not recording the
-     * rule at all.
-     */
-    levelReduction: results[0].levelReduction,
-    learningAreas: results.map(r => ({
-      name: r.learningAreaName,
-      sequence: r.sequence,
-      meanScore: r.meanScore === null ? null : Number(r.meanScore),
-      overallLevel: r.overallLevel,
-      /*
-       * Positions are omitted entirely when the school does not publish them.
-       *
-       * Nulling them at render time would leave the number in the frozen
-       * document, one query away from a screen that decided to show it. Some
-       * schools have moved away from ranking children under CBE, and honouring
-       * that means the snapshot does not carry the rank at all.
-       */
-      streamPosition: school?.showsPositions ? r.streamPosition : null,
-      gradePosition: school?.showsPositions ? r.gradePosition : null,
-      outOf: school?.showsPositions ? r.outOf : null,
-      competencies: (byArea.get(r.learningAreaId) ?? []).map(cmp => ({
-        title: cmp.title,
-        code: cmp.code,
-        level: cmp.level!,
-      })),
-    })),
-    finalisedAt: new Date().toISOString(),
-  };
 
   try {
     const [created] = await db
@@ -749,8 +690,7 @@ export const finaliseReportCard: TenantRouteHandler<FinaliseReportCardRoute> = a
         attendanceTotal: body.attendanceTotal,
         finalisedBy: c.var.user!.id,
         finalisedAt: new Date(),
-        // Minted here, with the snapshot it stands behind. Before finalisation
-        // there is nothing frozen for a code to verify.
+        // Minted here, with the snapshot it stands behind.
         verificationCode: mintVerificationCode(),
       })
       .returning();
@@ -762,7 +702,7 @@ export const finaliseReportCard: TenantRouteHandler<FinaliseReportCardRoute> = a
       entityType: "report_card",
       entityId: created.id,
       summary: `Finalised a report card for term ${term.number}`,
-      detail: { enrollmentId: body.enrollmentId, termId: body.termId },
+      detail: { enrollmentId: created.enrollmentId, termId: created.termId },
     });
 
     return c.json(created, HttpStatusCodes.CREATED);
@@ -776,6 +716,57 @@ export const finaliseReportCard: TenantRouteHandler<FinaliseReportCardRoute> = a
     }
     throw err;
   }
+};
+
+export const remakeReportCard: TenantRouteHandler<RemakeReportCardRoute> = async (c) => {
+  const { id } = c.req.valid("param");
+  const db = c.var.db;
+
+  // Locked, so a release cannot land between the check and the change.
+  const [card] = await db
+    .select()
+    .from(reportCards)
+    .where(eq(reportCards.id, id))
+    .for("update");
+
+  if (!card)
+    return c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND);
+
+  if (card.releasedAt)
+    return c.json({ message: WITH_THE_PARENTS }, HttpStatusCodes.CONFLICT);
+
+  if (!await resultsAtRest(db, card.termId))
+    return c.json(fieldError(["id"], RESULTS_DUE), HttpStatusCodes.UNPROCESSABLE_ENTITY);
+
+  const [snapshot] = (await reportCardsNow(db, c.var.school.id, card.termId, [card.enrollmentId])).values();
+
+  if (!snapshot)
+    return c.json(fieldError(["id"], NO_RESULTS), HttpStatusCodes.UNPROCESSABLE_ENTITY);
+
+  // What people wrote on it stays: only what comes from the results is made
+  // again. The code is a new one, since it vouches for what a card says.
+  const [remade] = await db
+    .update(reportCards)
+    .set({
+      snapshot,
+      finalisedBy: c.var.user!.id,
+      finalisedAt: new Date(),
+      verificationCode: mintVerificationCode(),
+    })
+    .where(eq(reportCards.id, card.id))
+    .returning();
+
+  await recordAudit(db, {
+    schoolId: c.var.school.id,
+    actorId: c.var.user!.id,
+    action: "report_card.remade",
+    entityType: "report_card",
+    entityId: card.id,
+    summary: `Made a report card for term ${snapshot.term.number} again`,
+    detail: { enrollmentId: card.enrollmentId, termId: card.termId },
+  });
+
+  return c.json(remade, HttpStatusCodes.OK);
 };
 
 export const updateReportCard: TenantRouteHandler<UpdateReportCardRoute> = async (c) => {
@@ -809,12 +800,8 @@ export const updateReportCard: TenantRouteHandler<UpdateReportCardRoute> = async
       return c.json({ message: refused }, HttpStatusCodes.FORBIDDEN);
   }
 
-  if (card.releasedAt) {
-    return c.json(
-      { message: "The parents have this report card already, so it cannot be changed" },
-      HttpStatusCodes.CONFLICT,
-    );
-  }
+  if (card.releasedAt)
+    return c.json({ message: WITH_THE_PARENTS }, HttpStatusCodes.CONFLICT);
 
   const { attendancePresent: present, attendanceTotal: total } = { ...card, ...changes };
   if ((present === null) !== (total === null)) {
@@ -838,36 +825,44 @@ export const releaseReportCard: TenantRouteHandler<ReleaseReportCardRoute> = asy
   const { id } = c.req.valid("param");
   const db = c.var.db;
 
-  // Finalised and not yet released, checked in the predicate so two heads
-  // clicking at once produce one release and one conflict.
-  const [updated] = await db
-    .update(reportCards)
-    .set({ releasedAt: new Date() })
-    .where(and(
-      eq(reportCards.id, id),
-      isNotNull(reportCards.finalisedAt),
-      isNull(reportCards.releasedAt),
-    ))
-    .returning();
+  // Locked, so two heads clicking at once produce one release and one conflict.
+  const [card] = await db
+    .select()
+    .from(reportCards)
+    .where(eq(reportCards.id, id))
+    .for("update");
 
-  if (!updated) {
-    const [existing] = await db
-      .select({ finalisedAt: reportCards.finalisedAt, releasedAt: reportCards.releasedAt })
-      .from(reportCards)
-      .where(eq(reportCards.id, id));
+  if (!card)
+    return c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND);
 
-    if (!existing)
-      return c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND);
-
+  if (card.releasedAt || !card.finalisedAt) {
     return c.json(
       {
-        message: existing.releasedAt
+        message: card.releasedAt
           ? "Already released"
           : "Finalise it before releasing — a guardian must not see a document that could still change",
       },
       HttpStatusCodes.CONFLICT,
     );
   }
+
+  // A release is for good, so this is the last chance to notice that a mark
+  // was put right and the card still has the old one.
+  if (!await resultsAtRest(db, card.termId))
+    return c.json(fieldError(["id"], RESULTS_DUE), HttpStatusCodes.UNPROCESSABLE_ENTITY);
+
+  if ((await outdatedCards(db, c.var.school.id, card.termId, [card])).size > 0) {
+    return c.json(
+      fieldError(["id"], "The results or details on this report card have changed since it was made. Make it again first."),
+      HttpStatusCodes.UNPROCESSABLE_ENTITY,
+    );
+  }
+
+  const [updated] = await db
+    .update(reportCards)
+    .set({ releasedAt: new Date() })
+    .where(eq(reportCards.id, card.id))
+    .returning();
 
   await recordAudit(db, {
     schoolId: c.var.school.id,
@@ -964,8 +959,9 @@ export const listReportCards: TenantRouteHandler<ListReportCardsRoute> = async (
     .select()
     .from(reportCards)
     .where(and(...filters));
+  const outdated = await outdatedCards(c.var.db, c.var.school.id, query.termId, rows);
 
-  return c.json(rows, HttpStatusCodes.OK);
+  return c.json(rows.map(row => ({ ...row, isOutdated: outdated.has(row.id) })), HttpStatusCodes.OK);
 };
 
 // ---------------------------------------------------------------------------

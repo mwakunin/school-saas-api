@@ -5,6 +5,18 @@ import type { AuditAction } from "@/db/schema";
 
 import { auditLog } from "@/db/schema";
 
+interface AuditEntry {
+  schoolId: string;
+  /** Null for something the system did with nobody asking. */
+  actorId?: string | null;
+  action: AuditAction;
+  entityType: string;
+  entityId?: string | null;
+  /** One line a human can read without joining anything. */
+  summary: string;
+  detail?: Record<string, unknown>;
+}
+
 /**
  * Who changed a mark, who reversed a payment, who released a report card.
  *
@@ -28,21 +40,8 @@ import { auditLog } from "@/db/schema";
  * entry said something different is precisely the person who must not be able
  * to change it.
  */
-export async function recordAudit(
-  db: AppDb,
-  entry: {
-    schoolId: string;
-    /** Null for something the system did with nobody asking. */
-    actorId?: string | null;
-    action: AuditAction;
-    entityType: string;
-    entityId?: string | null;
-    /** One line a human can read without joining anything. */
-    summary: string;
-    detail?: Record<string, unknown>;
-  },
-): Promise<void> {
-  await db.insert(auditLog).values({
+export async function recordAudit(db: AppDb, entries: AuditEntry | AuditEntry[]): Promise<void> {
+  await db.insert(auditLog).values([entries].flat().map(entry => ({
     schoolId: entry.schoolId,
     actorId: entry.actorId ?? null,
     action: entry.action,
@@ -53,5 +52,5 @@ export async function recordAudit(
     // The column's default is when the request began. A request can wait for
     // another's change and then make its own, which would list the two backwards.
     at: sql`clock_timestamp()`,
-  });
+  })));
 }

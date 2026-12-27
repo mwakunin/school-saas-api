@@ -13,6 +13,7 @@ import {
   reportCards,
   schools,
   streams,
+  students,
   termResults,
   terms,
 } from "@/db/schema";
@@ -943,6 +944,61 @@ describe("assessment", () => {
       expect(second).toMatchObject({ saved: 2, updated: 1 });
     });
 
+    it("says in the history whose mark changed, and what it was", async () => {
+      const ctx = await seed("alpha");
+      const exam = await makeAssessment(ctx);
+      const project = await makeAssessment(ctx, { title: "Project", kind: "observation", maxScore: undefined });
+      const [wanjiku, otieno, chebet] = ctx.pupils.map(pupil => pupil.enrolmentId);
+      const strand = ctx.subStrands[0];
+      const save = async (id: string, scores: object[], as = ctx.teacher) =>
+        (await put(`/assessments/${id}/scores`, { scores }, jsonHeaders("alpha", as))).json();
+      const history = async (query = "") => {
+        const res = await app.request(`/audit-log?${query}`, { headers: tenantHeaders("alpha", ctx.admin) });
+        return (await res.json()).entries as { action: string; summary: string; entityId: string; pupil: { name: string } | null; detail: unknown }[];
+      };
+
+      await save(exam.id, [{ enrollmentId: wanjiku, rawScore: 45 }, { enrollmentId: otieno, rawScore: 60 }, { enrollmentId: chebet, isAbsent: true }]);
+      await save(project.id, [{ enrollmentId: wanjiku, competencyId: strand.id, level: "approaching" }]);
+      expect((await history()).map(entry => entry.summary)).toEqual([
+        "Entered 1 mark in \"Project\", Mathematics",
+        "Entered 3 marks in \"Opener Exam\", Mathematics",
+      ]);
+
+      // The whole grid again, with one mark put right, by somebody else.
+      expect(await save(exam.id, [{ enrollmentId: wanjiku, rawScore: 54 }, { enrollmentId: otieno, rawScore: 60 }, { enrollmentId: chebet, isAbsent: true }], ctx.admin))
+        .toEqual({ saved: 3, updated: 1 });
+      const [latest, ...older] = await history();
+      expect(older).toHaveLength(2);
+      expect(latest).toMatchObject({
+        action: "mark.changed",
+        summary: "Changed a mark from 45 to 54 in \"Opener Exam\", Mathematics",
+        pupil: { name: expect.stringContaining("Wanjiku") },
+        detail: { assessmentId: exam.id, enrollmentId: wanjiku, from: { rawScore: "45.00" }, to: { rawScore: "54.00" } },
+      });
+      // Nobody else's mark became that of whoever pressed Save.
+      const entered = new Map((await db.select().from(assessmentScores).where(eq(assessmentScores.assessmentId, exam.id))).map(row => [row.enrollmentId, row.enteredBy]));
+      expect(entered.get(wanjiku)).not.toBe(entered.get(otieno));
+
+      await save(exam.id, [{ enrollmentId: wanjiku, isAbsent: true }, { enrollmentId: otieno, rawScore: 60, comment: "Neat" }, { enrollmentId: chebet, rawScore: 0 }]);
+      await save(project.id, [{ enrollmentId: wanjiku, competencyId: strand.id, level: "meeting" }]);
+      await save(project.id, [{ enrollmentId: wanjiku, competencyId: strand.id }]);
+      expect((await history("action=mark.changed")).map(entry => entry.summary).toSorted()).toEqual([
+        `Changed "${strand.title}" from Approaching expectation to Meeting expectation in "Project", Mathematics`,
+        `Changed "${strand.title}" from Meeting expectation to no mark in "Project", Mathematics`,
+        "Changed a mark from 45 to 54 in \"Opener Exam\", Mathematics",
+        "Changed a mark from 54 to absent in \"Opener Exam\", Mathematics",
+        "Changed a mark from absent to 0 in \"Opener Exam\", Mathematics",
+        "Changed the comment on a mark in \"Opener Exam\", Mathematics",
+      ].toSorted());
+      // Everything one mark has been.
+      expect(await history(`entityId=${latest.entityId}`)).toHaveLength(2);
+
+      // Sent again as it is, by a lost answer or a second press, it says nothing.
+      const said = (await history()).length;
+      await save(exam.id, [{ enrollmentId: chebet, rawScore: 0 }]);
+      expect(await history()).toHaveLength(said);
+    });
+
     it("takes the last value when a pupil appears twice in one grid", async () => {
       const ctx = await seed("alpha");
       const assessment = await makeAssessment(ctx);
@@ -1043,7 +1099,9 @@ describe("assessment", () => {
       ]);
       ctx.subStrands.push(...await db.insert(competencies).values([
         { ...values, parentId: "ffffffff-ffff-4fff-8fff-ffffffffffff", title: "Measuring angles", sequence: 2 },
-        { ...values, parentId: "00000000-0000-4000-8000-000000000000", title: "Reading a compass", sequence: 1 },
+        // And two that only their ids tell apart.
+        { ...values, id: "11111111-1111-4111-8111-111111111111", code: "first", parentId: "00000000-0000-4000-8000-000000000000", title: "Reading a compass", sequence: 1 },
+        { ...values, id: "22222222-2222-4222-8222-222222222222", code: "second", parentId: "00000000-0000-4000-8000-000000000000", title: "Reading a compass", sequence: 1 },
       ]).returning());
 
       const observation = await makeAssessment(ctx, { title: "Project", kind: "observation", maxScore: undefined });
@@ -1055,9 +1113,10 @@ describe("assessment", () => {
 
       const card = await (await post("/report-cards/finalise", { enrollmentId: ctx.pupils[0].enrolmentId, termId: ctx.term.id }, jsonHeaders("alpha", ctx.admin))).json();
       const maths = card.snapshot.learningAreas.find((area: { name: string }) => area.name === "Mathematics");
-      const inOrder = ctx.subStrands.map((strand: { title: string }) => strand.title);
+      const named = (strand: { title: string; code: string | null }) => [strand.title, strand.code];
+      const inOrder = ctx.subStrands.map(named);
       expect(inOrder.length).toBeGreaterThan(3);
-      expect(maths.competencies.map((strand: { title: string }) => strand.title)).toEqual(inOrder);
+      expect(maths.competencies.map(named)).toEqual(inOrder);
     });
 
     it("does not change when the marks behind it change", async () => {
@@ -1096,19 +1155,219 @@ describe("assessment", () => {
       expect(maths.meanScore).toBe(90);
     });
 
-    it("refuses to rewrite a finalised snapshot at the database level", async () => {
+    it("refuses to rewrite a released snapshot at the database level", async () => {
       const ctx = await computed("alpha");
       const card = await (await post("/report-cards/finalise", {
         enrollmentId: ctx.pupils[0].enrolmentId,
         termId: ctx.term.id,
       }, jsonHeaders("alpha", ctx.admin))).json();
+      const change = (set: Partial<typeof reportCards.$inferInsert>) =>
+        db.update(reportCards).set(set).where(eq(reportCards.id, card.id));
+
+      // Before its release it can be made again, but for the same child.
+      await expect(change({ enrollmentId: ctx.pupils[1].enrolmentId })).rejects.toThrow();
+      await expect(change({ finalisedAt: null, verificationCode: null })).rejects.toThrow();
+      expect((await post(`/report-cards/${card.id}/release`, {}, jsonHeaders("alpha", ctx.admin))).status).toBe(200);
 
       // Not a convention — a trigger. The snapshot is the printed document.
-      await expect(
-        db.update(reportCards)
-          .set({ snapshot: { tampered: true } })
-          .where(eq(reportCards.id, card.id)),
-      ).rejects.toThrow();
+      await expect(change({ snapshot: { tampered: true } })).rejects.toThrow();
+      // And taking the release back would only open it again.
+      await expect(change({ releasedAt: null })).rejects.toThrow();
+      await expect(change({ verificationCode: "another" })).rejects.toThrow();
+    });
+
+    describe("made again before the parents have it", () => {
+      /** Two finished cards, one written on, and a way to put a mark right. */
+      async function made() {
+        const ctx = await computed("alpha");
+        const admin = jsonHeaders("alpha", ctx.admin);
+        const teacher = jsonHeaders("alpha", ctx.teacher);
+        const cards: { id: string; verificationCode: string }[] = [];
+        for (const { enrolmentId } of ctx.pupils.slice(0, 2)) {
+          cards.push(await (await post("/report-cards/finalise", {
+            enrollmentId: enrolmentId,
+            termId: ctx.term.id,
+            classTeacherComment: "A strong term.",
+            attendancePresent: 58,
+            attendanceTotal: 62,
+          }, admin)).json());
+        }
+        const [exam] = (await (await app.request(`/assessments?termId=${ctx.term.id}`, { headers: admin })).json())
+          .filter((one: { title: string }) => one.title === "Opener Exam");
+
+        return {
+          ctx,
+          admin,
+          teacher,
+          cards,
+          exam,
+          act: (id: string, act: "remake" | "release", headers = admin) => post(`/report-cards/${id}/${act}`, {}, headers),
+          compute: () => post("/term-results/compute", { termId: ctx.term.id }, admin),
+          putRight: async (pupil: number, rawScore: number) => {
+            await post(`/assessments/${exam.id}/unpublish`, {}, teacher);
+            await put(`/assessments/${exam.id}/scores`, { scores: [{ enrollmentId: ctx.pupils[pupil].enrolmentId, rawScore }] }, teacher);
+            await post(`/assessments/${exam.id}/publish`, {}, teacher);
+            await post("/term-results/compute", { termId: ctx.term.id }, admin);
+          },
+          /** A second subject for the first and the third pupil, finished and not worked out yet. */
+          english: async () => {
+            const [area] = await db.select().from(learningAreas).where(and(eq(learningAreas.schoolId, ctx.school.id), eq(learningAreas.name, "English")));
+            const paper = await makeAssessment(ctx, { title: "English paper", learningAreaId: area.id });
+            await put(`/assessments/${paper.id}/scores`, { scores: [0, 2].map(pupil => ({ enrollmentId: ctx.pupils[pupil].enrolmentId, rawScore: 60 })) }, teacher);
+            await post(`/assessments/${paper.id}/publish`, {}, teacher);
+            return { area, paper };
+          },
+          outdated: async () => {
+            const listed = await (await app.request(`/report-cards?termId=${ctx.term.id}`, { headers: teacher })).json();
+            return cards.map(card => listed.find((one: { id: string }) => one.id === card.id).isOutdated);
+          },
+        };
+      }
+      const mathsOn = (card: { snapshot: { learningAreas: { name: string }[] } }) => card.snapshot.learningAreas.find(area => area.name === "Mathematics");
+
+      it("takes a mark that was put right, and keeps what people wrote", async () => {
+        const { admin, cards: [card], act, putRight, outdated } = await made();
+        expect(await outdated()).toEqual([false, false]);
+
+        // The first of three, now last, so the second is first.
+        await putRight(0, 10);
+        expect(await outdated()).toEqual([true, true]);
+        const refused = await act(card.id, "release");
+        expect(refused.status).toBe(422);
+        expect((await refused.json()).error.issues[0].message).toMatch(/Make it again first/);
+
+        const res = await act(card.id, "remake");
+        expect(res.status).toBe(200);
+        const remade = await res.json();
+        expect(mathsOn(remade)).toMatchObject({ meanScore: 10, streamPosition: 3, overallLevel: "exceeding" });
+        expect(remade).toMatchObject({ id: card.id, classTeacherComment: "A strong term.", attendancePresent: 58, attendanceTotal: 62, releasedAt: null });
+        expect(remade.verificationCode).not.toBe(card.verificationCode);
+        expect(await outdated()).toEqual([false, true]);
+
+        const { entries } = await (await app.request("/audit-log?action=report_card.remade", { headers: admin })).json();
+        expect(entries).toMatchObject([{ summary: "Made a report card for term 1 again", entityId: card.id, pupil: { admissionNumber: "2026/001" } }]);
+      });
+
+      it("leaves a card alone once the parents have it", async () => {
+        const { cards: [card, other], act, putRight, outdated } = await made();
+        const released = await (await act(card.id, "release")).json();
+        await putRight(0, 10);
+
+        // What they have says what it said, and nobody is told to make it again.
+        expect(await outdated()).toEqual([false, true]);
+        expect((await act(card.id, "remake")).status).toBe(409);
+        const [now] = await db.select().from(reportCards).where(eq(reportCards.id, card.id));
+        expect(now.snapshot).toEqual(released.snapshot);
+
+        expect((await act(other.id, "remake")).status).toBe(200);
+        expect((await act(other.id, "release")).status).toBe(200);
+      });
+
+      it("notices a name that was corrected, and a school that stops ranking", async () => {
+        const { ctx, cards: [card], act, outdated } = await made();
+        await db.update(students).set({ familyName: "Kamau" }).where(eq(students.id, ctx.pupils[0].student.id));
+        expect(await outdated()).toEqual([true, false]);
+        expect((await (await act(card.id, "remake")).json()).snapshot.student.name).toMatch(/Kamau$/);
+        await db.update(schools).set({ showsPositions: false }).where(eq(schools.id, ctx.school.id));
+        expect(await outdated()).toEqual([true, true]);
+      });
+
+      it("has nothing to make it from while the marks are taken back", async () => {
+        const { ctx, teacher, cards: [, card], exam, act, compute } = await made();
+        // Otieno has only the exam.
+        await post(`/assessments/${exam.id}/unpublish`, {}, teacher);
+        await compute();
+        for (const what of ["remake", "release"] as const)
+          expect((await act(card.id, what)).status).toBe(422);
+        const [kept] = await db.select().from(reportCards).where(eq(reportCards.id, card.id));
+        expect(mathsOn(kept as never)).toMatchObject({ meanScore: 70 });
+        expect(kept.enrollmentId).toBe(ctx.pupils[1].enrolmentId);
+      });
+
+      it("waits for a subject that was taken back to be worked out again", async () => {
+        const { ctx, admin, teacher, cards: [card, other], exam, act, compute, english } = await made();
+        const { paper } = await english();
+        // It was in nobody's results yet, so nothing is missing from them.
+        await post(`/assessments/${paper.id}/unpublish`, {}, teacher);
+        expect((await act(other.id, "release")).status).toBe(200);
+        await post(`/assessments/${paper.id}/publish`, {}, teacher);
+        await compute();
+        expect((await act(card.id, "remake")).status).toBe(200);
+
+        const third = () => post("/report-cards/finalise", { enrollmentId: ctx.pupils[2].enrolmentId, termId: ctx.term.id }, admin);
+        const allRefused = async () => {
+          for (const res of [await act(card.id, "remake"), await act(card.id, "release"), await third()]) {
+            expect(res.status).toBe(422);
+            expect((await res.json()).error.issues[0].message).toMatch(/Work out the results again first/);
+          }
+        };
+        await post(`/assessments/${exam.id}/unpublish`, {}, teacher);
+        await allRefused();
+        await post(`/assessments/${exam.id}/publish`, {}, teacher);
+        await allRefused();
+
+        await compute();
+        expect((await third()).status).toBe(201);
+        const { snapshot } = await (await act(card.id, "release")).json();
+        expect(snapshot.learningAreas.map((area: { name: string }) => area.name).toSorted()).toEqual(["English", "Mathematics"]);
+      });
+
+      it("minds the order of the subjects, not their numbers", async () => {
+        const { ctx, cards: [card], act, compute, english, outdated } = await made();
+        const { area } = await english();
+        const number = (id: string, sequence: number) => db.update(learningAreas).set({ sequence }).where(eq(learningAreas.id, id));
+        await number(area.id, 10);
+        await number(ctx.maths.id, 20);
+        await compute();
+        await act(card.id, "remake");
+
+        await number(ctx.maths.id, 30);
+        expect(await outdated()).toEqual([false, false]);
+        await number(ctx.maths.id, 5);
+        expect(await outdated()).toEqual([true, false]);
+      });
+
+      it("knows a card and a child by an id in capitals too", async () => {
+        const { ctx, admin, cards: [card], act, putRight } = await made();
+        await putRight(0, 10);
+        expect((await act(card.id.toUpperCase(), "release")).status).toBe(422);
+        expect((await act(card.id.toUpperCase(), "remake")).status).toBe(200);
+        expect((await act(card.id.toUpperCase(), "release")).status).toBe(200);
+
+        const third = await post("/report-cards/finalise", { enrollmentId: ctx.pupils[2].enrolmentId.toUpperCase(), termId: ctx.term.id }, admin);
+        expect(third.status).toBe(201);
+      });
+
+      it("waits for a school that is turning positions off", async () => {
+        const { ctx, cards: [card], act } = await made();
+        const holderPid = Promise.withResolvers<number>();
+        const commit = Promise.withResolvers<void>();
+        const holder = db.transaction(async (tx) => {
+          await tx.update(schools).set({ showsPositions: false }).where(eq(schools.id, ctx.school.id));
+          holderPid.resolve(await backendPid(tx));
+          await commit.promise;
+        });
+
+        let pending: Promise<Response>;
+        try {
+          const pid = await holderPid.promise;
+          pending = Promise.resolve(act(card.id, "release"));
+          expect(await waitForBlockedBackend(pid, 15_000)).toBe(true);
+        }
+        finally {
+          commit.resolve();
+          await holder;
+        }
+        // The card has the ranks on it.
+        expect((await pending).status).toBe(422);
+      }, 30_000);
+
+      it("is the head's to do, at their own school", async () => {
+        const { teacher, cards: [card], act } = await made();
+        expect((await act(card.id, "remake", teacher)).status).toBe(403);
+        const elsewhere = await seed("beta");
+        expect((await act(card.id, "remake", jsonHeaders("beta", elsewhere.admin))).status).toBe(404);
+      });
     });
 
     it("lists one class's cards, or one child's", async () => {

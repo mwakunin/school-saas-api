@@ -293,6 +293,10 @@ export async function computeTermResults(
   if (!term)
     return { enrolments: 0, results: 0, cleared: 0 };
 
+  // Whatever `unpublishAssessment` took down is worked out again below, or has
+  // no marks that count any more.
+  await db.update(terms).set({ resultsClearedAt: null }).where(eq(terms.id, termId));
+
   /*
    * Everyone who was enrolled DURING the term, not everyone enrolled now.
    *

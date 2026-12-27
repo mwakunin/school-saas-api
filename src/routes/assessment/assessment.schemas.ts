@@ -96,7 +96,7 @@ export const saveScoresSchema = toZodV4SchemaTyped(
 export const saveScoresResultSchema = toZodV4SchemaTyped(
   z.object({
     saved: z.number().int(),
-    /** Rows that replaced an existing entry rather than adding one. */
+    /** Marks that were there already and are different now. */
     updated: z.number().int(),
   }),
 );
@@ -143,6 +143,16 @@ export const computeResultsResultSchema = toZodV4SchemaTyped(
 );
 
 export const reportCardSchema = toZodV4SchemaTyped(rawReportCard);
+
+export const listedReportCardSchema = toZodV4SchemaTyped(
+  rawReportCard.extend({
+    /**
+     * Whether it would say something else if it were made now, so it has to be
+     * made again before it can be released. Never for one that is released.
+     */
+    isOutdated: z.boolean(),
+  }),
+);
 
 /**
  * A report card ready to print, QR and all.

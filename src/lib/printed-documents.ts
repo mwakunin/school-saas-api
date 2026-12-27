@@ -37,7 +37,7 @@ import { boundPages, printedPage, remark, signatures, table } from "./printed-pa
  * are printed with the day they were true.
  */
 
-const LEVELS: Record<PerformanceLevel, string> = {
+export const LEVELS: Record<PerformanceLevel, string> = {
   exceeding: "Exceeding expectation",
   meeting: "Meeting expectation",
   approaching: "Approaching expectation",

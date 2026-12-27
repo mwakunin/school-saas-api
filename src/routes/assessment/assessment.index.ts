@@ -25,6 +25,7 @@ router
   .openapi(routes.listReportCards, handlers.listReportCards)
   .openapi(routes.getReportCard, handlers.getReportCard)
   .openapi(routes.getReportCardPdf, handlers.getReportCardPdf)
+  .openapi(routes.remakeReportCard, handlers.remakeReportCard)
   .openapi(routes.updateReportCard, handlers.updateReportCard)
   .openapi(routes.releaseReportCard, handlers.releaseReportCard)
   .openapi(routes.meritList, handlers.meritList)
