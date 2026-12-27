@@ -34,7 +34,7 @@ Sold to many schools. Each school is a tenant.
 | Backend | Hono + `@hono/zod-openapi` |
 | ORM | Drizzle (postgres) |
 | Database | Neon (serverless Postgres) |
-| Frontend | Next.js in `web/`, a package of its own: TanStack Query, `openapi-fetch`, Tailwind |
+| Frontend | Next.js, in a repository of its own: [`school-saas-web`](https://github.com/mwakunin/school-saas-web) |
 | Auth | Better Auth |
 | Email | Resend |
 | SMS | Africa's Talking |
@@ -657,7 +657,7 @@ Worth knowing when adding a route: every tenant router mounts at `/` and registe
 3. ~~Students, guardians, enrollment (§5.3).~~ **Done.**
 4. ~~Fees: structures → invoice generation for one term (§5.7).~~ **Done.**
 5. ~~C2B webhook, matcher and reconciliation queue (§5.8).~~ **Done.** — but **`registerC2bUrls` has never been run against Daraja's sandbox.** It is written and wired; exercising it needs real credentials and a publicly reachable tunnel, and until that happens no school's callbacks are actually registered with Safaricom. Everything downstream of a delivered confirmation is tested.
-6. ~~Bursar dashboard: outstanding balances per class.~~ **Done**, in `web/`, with the rest of the bursar's day: a pupil's account, recording and placing payments, the M-Pesa queue, reminders, and loading the register. There are no screens yet for fee structures and raising invoices, or for teachers, parents and the superadmin.
+6. ~~Bursar dashboard: outstanding balances per class.~~ **Done**, in `school-saas-web`, with the rest of the bursar's day: a pupil's account, recording and placing payments, the M-Pesa queue, reminders, and loading the register. There are no screens yet for fee structures and raising invoices, or for teachers, parents and the superadmin.
 7. **Put it in front of one real school before writing anything else.**
 8. ~~Curriculum seed + assessment + report cards (§5.4–5.6).~~ **Done.** — the learning areas are real; the strands are marked `(placeholder)` rather than transcribed from KICD's published designs. Replacing them is a data change and nothing else.
 
@@ -726,15 +726,7 @@ The seed prints a **running order** alongside the data it describes — which re
 - **Guardians are on phones, on patchy data.** Parent portal must be light and SMS must carry the important things.
 - **Rehearse presentations offline-capable.** Live SaaS over Kenyan school wifi has ruined better products.
 
-What `web/` holds to:
-
-- **No answer is not a no.** The API undoes what it was doing before it answers 500, so that is a refusal and nothing was saved. A dropped connection or a proxy's 502 says nothing either way (`NoAnswer` in `lib/api/answer.ts`). A form that gets one says it may have been done.
-- **A payment and a batch of texts go through `useOneAct`** (`lib/one-act.ts`). After no answer it can only send exactly the same thing again, under the same `Idempotency-Key`. A corrected body would be a second payment. Closing the form or leaving the page does not end the doubt: what was sent is kept until it is settled, and the form opens with it.
-- **What one person saw or began never passes to the next.** Every tab shares one session, so signing in or out tells the other tabs, and they empty themselves and ask again who this is (`lib/session.ts`).
-- **The screens work nothing out.** Balances, counts and who may do what come from the API. The gate decides what to draw, never what is allowed.
-- **The API's types are generated** from its own description, and CI fails when they are out of date (`web/README.md`).
-- **Say what happened to the person's work**, in the words they use at the counter: pupil, term, class, paid. No status codes, no field names, and nothing that says only "error".
-- **Every screen works at 360 px and with a keyboard.** `pnpm screens` checks both widths against the demo school.
+The screens and what they hold to are in [`school-saas-web`](https://github.com/mwakunin/school-saas-web). Its types are made from this API's `/doc`, and nothing checks the two repositories against each other: after a route changes, run `pnpm codegen` there.
 
 ---
 

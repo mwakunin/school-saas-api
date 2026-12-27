@@ -139,61 +139,6 @@ jobs:
           TEST_APP_DATABASE_URL: postgresql://school_app:school_app@localhost:5435/fresh
           TEST_AUTH_DATABASE_URL: postgresql://school_auth:school_auth@localhost:5435/fresh
 
-  web:
-    name: web app
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24
-          cache: pnpm
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            web/pnpm-lock.yaml
-
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm install --frozen-lockfile
-        working-directory: web
-
-      # The web app's types are made from the API's own description. If a route
-      # changed and they did not, the type checker would be checking the past.
-      - name: The API's types are up to date
-        run: |
-          pnpm openapi
-          pnpm -C web codegen
-          git diff --exit-code -- web/src/lib/api/schema.d.ts || {
-            echo "Run 'pnpm openapi', then 'pnpm codegen' in web/, and commit the result." >&2
-            exit 1
-          }
-
-      - run: pnpm lint
-        working-directory: web
-      - run: pnpm typecheck
-        working-directory: web
-      - run: pnpm test
-        working-directory: web
-
-      - name: Build the image
-        run: docker build -t school-web:ci web
-
-      - name: The image serves the sign-in page
-        run: |
-          docker run -d --name web-smoke -p 3000:3000 school-web:ci
-          for i in $(seq 1 20); do
-            if curl -fsS http://localhost:3000/sign-in | grep -q "Sign in"; then
-              docker rm -f web-smoke >/dev/null
-              exit 0
-            fi
-            sleep 1
-          done
-          docker logs web-smoke >&2
-          exit 1
-
   docker:
     name: docker image builds
     runs-on: ubuntu-latest
