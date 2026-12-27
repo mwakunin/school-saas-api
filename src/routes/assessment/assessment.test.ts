@@ -1099,7 +1099,9 @@ describe("assessment", () => {
       ]);
       ctx.subStrands.push(...await db.insert(competencies).values([
         { ...values, parentId: "ffffffff-ffff-4fff-8fff-ffffffffffff", title: "Measuring angles", sequence: 2 },
-        { ...values, parentId: "00000000-0000-4000-8000-000000000000", title: "Reading a compass", sequence: 1 },
+        // And two that only their ids tell apart.
+        { ...values, id: "11111111-1111-4111-8111-111111111111", code: "first", parentId: "00000000-0000-4000-8000-000000000000", title: "Reading a compass", sequence: 1 },
+        { ...values, id: "22222222-2222-4222-8222-222222222222", code: "second", parentId: "00000000-0000-4000-8000-000000000000", title: "Reading a compass", sequence: 1 },
       ]).returning());
 
       const observation = await makeAssessment(ctx, { title: "Project", kind: "observation", maxScore: undefined });
@@ -1111,9 +1113,10 @@ describe("assessment", () => {
 
       const card = await (await post("/report-cards/finalise", { enrollmentId: ctx.pupils[0].enrolmentId, termId: ctx.term.id }, jsonHeaders("alpha", ctx.admin))).json();
       const maths = card.snapshot.learningAreas.find((area: { name: string }) => area.name === "Mathematics");
-      const inOrder = ctx.subStrands.map((strand: { title: string }) => strand.title);
+      const named = (strand: { title: string; code: string | null }) => [strand.title, strand.code];
+      const inOrder = ctx.subStrands.map(named);
       expect(inOrder.length).toBeGreaterThan(3);
-      expect(maths.competencies.map((strand: { title: string }) => strand.title)).toEqual(inOrder);
+      expect(maths.competencies.map(named)).toEqual(inOrder);
     });
 
     it("does not change when the marks behind it change", async () => {
@@ -1206,6 +1209,14 @@ describe("assessment", () => {
             await post(`/assessments/${exam.id}/publish`, {}, teacher);
             await post("/term-results/compute", { termId: ctx.term.id }, admin);
           },
+          /** A second subject for the first and the third pupil, finished and not worked out yet. */
+          english: async () => {
+            const [area] = await db.select().from(learningAreas).where(and(eq(learningAreas.schoolId, ctx.school.id), eq(learningAreas.name, "English")));
+            const paper = await makeAssessment(ctx, { title: "English paper", learningAreaId: area.id });
+            await put(`/assessments/${paper.id}/scores`, { scores: [0, 2].map(pupil => ({ enrollmentId: ctx.pupils[pupil].enrolmentId, rawScore: 60 })) }, teacher);
+            await post(`/assessments/${paper.id}/publish`, {}, teacher);
+            return { area, paper };
+          },
           outdated: async () => {
             const listed = await (await app.request(`/report-cards?termId=${ctx.term.id}`, { headers: teacher })).json();
             return cards.map(card => listed.find((one: { id: string }) => one.id === card.id).isOutdated);
@@ -1272,6 +1283,84 @@ describe("assessment", () => {
         expect(mathsOn(kept as never)).toMatchObject({ meanScore: 70 });
         expect(kept.enrollmentId).toBe(ctx.pupils[1].enrolmentId);
       });
+
+      it("waits for a subject that was taken back to be worked out again", async () => {
+        const { ctx, admin, teacher, cards: [card, other], exam, act, compute, english } = await made();
+        const { paper } = await english();
+        // It was in nobody's results yet, so nothing is missing from them.
+        await post(`/assessments/${paper.id}/unpublish`, {}, teacher);
+        expect((await act(other.id, "release")).status).toBe(200);
+        await post(`/assessments/${paper.id}/publish`, {}, teacher);
+        await compute();
+        expect((await act(card.id, "remake")).status).toBe(200);
+
+        const third = () => post("/report-cards/finalise", { enrollmentId: ctx.pupils[2].enrolmentId, termId: ctx.term.id }, admin);
+        const allRefused = async () => {
+          for (const res of [await act(card.id, "remake"), await act(card.id, "release"), await third()]) {
+            expect(res.status).toBe(422);
+            expect((await res.json()).error.issues[0].message).toMatch(/Work out the results again first/);
+          }
+        };
+        await post(`/assessments/${exam.id}/unpublish`, {}, teacher);
+        await allRefused();
+        await post(`/assessments/${exam.id}/publish`, {}, teacher);
+        await allRefused();
+
+        await compute();
+        expect((await third()).status).toBe(201);
+        const { snapshot } = await (await act(card.id, "release")).json();
+        expect(snapshot.learningAreas.map((area: { name: string }) => area.name).toSorted()).toEqual(["English", "Mathematics"]);
+      });
+
+      it("minds the order of the subjects, not their numbers", async () => {
+        const { ctx, cards: [card], act, compute, english, outdated } = await made();
+        const { area } = await english();
+        const number = (id: string, sequence: number) => db.update(learningAreas).set({ sequence }).where(eq(learningAreas.id, id));
+        await number(area.id, 10);
+        await number(ctx.maths.id, 20);
+        await compute();
+        await act(card.id, "remake");
+
+        await number(ctx.maths.id, 30);
+        expect(await outdated()).toEqual([false, false]);
+        await number(ctx.maths.id, 5);
+        expect(await outdated()).toEqual([true, false]);
+      });
+
+      it("knows a card and a child by an id in capitals too", async () => {
+        const { ctx, admin, cards: [card], act, putRight } = await made();
+        await putRight(0, 10);
+        expect((await act(card.id.toUpperCase(), "release")).status).toBe(422);
+        expect((await act(card.id.toUpperCase(), "remake")).status).toBe(200);
+        expect((await act(card.id.toUpperCase(), "release")).status).toBe(200);
+
+        const third = await post("/report-cards/finalise", { enrollmentId: ctx.pupils[2].enrolmentId.toUpperCase(), termId: ctx.term.id }, admin);
+        expect(third.status).toBe(201);
+      });
+
+      it("waits for a school that is turning positions off", async () => {
+        const { ctx, cards: [card], act } = await made();
+        const holderPid = Promise.withResolvers<number>();
+        const commit = Promise.withResolvers<void>();
+        const holder = db.transaction(async (tx) => {
+          await tx.update(schools).set({ showsPositions: false }).where(eq(schools.id, ctx.school.id));
+          holderPid.resolve(await backendPid(tx));
+          await commit.promise;
+        });
+
+        let pending: Promise<Response>;
+        try {
+          const pid = await holderPid.promise;
+          pending = Promise.resolve(act(card.id, "release"));
+          expect(await waitForBlockedBackend(pid, 15_000)).toBe(true);
+        }
+        finally {
+          commit.resolve();
+          await holder;
+        }
+        // The card has the ranks on it.
+        expect((await pending).status).toBe(422);
+      }, 30_000);
 
       it("is the head's to do, at their own school", async () => {
         const { teacher, cards: [card], act } = await made();

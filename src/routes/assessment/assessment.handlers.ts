@@ -549,12 +549,16 @@ export const unpublishAssessment: TenantRouteHandler<UnpublishAssessmentRoute> =
    * same rule `computeTermResults` already follows when it clears results
    * nothing stands behind.
    */
-  await db
+  const { rowCount: cleared } = await db
     .delete(termResults)
     .where(and(
       eq(termResults.termId, withdrawn.termId),
       eq(termResults.learningAreaId, withdrawn.learningAreaId),
     ));
+
+  // Until somebody recomputes, no report card is made or released without them.
+  if (cleared)
+    await db.update(terms).set({ resultsClearedAt: new Date() }).where(eq(terms.id, withdrawn.termId));
 
   /*
    * Withdrawing is the one worth logging most.
@@ -642,6 +646,7 @@ export const listTermResults: TenantRouteHandler<ListTermResultsRoute> = async (
 
 const WITH_THE_PARENTS = "The parents have this report card already, so it cannot be changed";
 const NO_RESULTS = "Nothing has been computed for this child in this term yet";
+const RESULTS_DUE = "Marking was opened again, so some of this term's results are missing. Work out the results again first.";
 
 export const finaliseReportCard: TenantRouteHandler<FinaliseReportCardRoute> = async (c) => {
   const body = c.req.valid("json");
@@ -659,8 +664,10 @@ export const finaliseReportCard: TenantRouteHandler<FinaliseReportCardRoute> = a
     );
   }
 
-  await resultsAtRest(db, body.termId);
-  const snapshot = (await reportCardsNow(db, c.var.school.id, body.termId, [body.enrollmentId])).get(body.enrollmentId);
+  if (!await resultsAtRest(db, body.termId))
+    return c.json(fieldError(["termId"], RESULTS_DUE), HttpStatusCodes.UNPROCESSABLE_ENTITY);
+
+  const [snapshot] = (await reportCardsNow(db, c.var.school.id, body.termId, [body.enrollmentId])).values();
 
   if (!snapshot) {
     return c.json(
@@ -695,7 +702,7 @@ export const finaliseReportCard: TenantRouteHandler<FinaliseReportCardRoute> = a
       entityType: "report_card",
       entityId: created.id,
       summary: `Finalised a report card for term ${term.number}`,
-      detail: { enrollmentId: body.enrollmentId, termId: body.termId },
+      detail: { enrollmentId: created.enrollmentId, termId: created.termId },
     });
 
     return c.json(created, HttpStatusCodes.CREATED);
@@ -728,8 +735,10 @@ export const remakeReportCard: TenantRouteHandler<RemakeReportCardRoute> = async
   if (card.releasedAt)
     return c.json({ message: WITH_THE_PARENTS }, HttpStatusCodes.CONFLICT);
 
-  await resultsAtRest(db, card.termId);
-  const snapshot = (await reportCardsNow(db, c.var.school.id, card.termId, [card.enrollmentId])).get(card.enrollmentId);
+  if (!await resultsAtRest(db, card.termId))
+    return c.json(fieldError(["id"], RESULTS_DUE), HttpStatusCodes.UNPROCESSABLE_ENTITY);
+
+  const [snapshot] = (await reportCardsNow(db, c.var.school.id, card.termId, [card.enrollmentId])).values();
 
   if (!snapshot)
     return c.json(fieldError(["id"], NO_RESULTS), HttpStatusCodes.UNPROCESSABLE_ENTITY);
@@ -744,7 +753,7 @@ export const remakeReportCard: TenantRouteHandler<RemakeReportCardRoute> = async
       finalisedAt: new Date(),
       verificationCode: mintVerificationCode(),
     })
-    .where(eq(reportCards.id, id))
+    .where(eq(reportCards.id, card.id))
     .returning();
 
   await recordAudit(db, {
@@ -752,7 +761,7 @@ export const remakeReportCard: TenantRouteHandler<RemakeReportCardRoute> = async
     actorId: c.var.user!.id,
     action: "report_card.remade",
     entityType: "report_card",
-    entityId: id,
+    entityId: card.id,
     summary: `Made a report card for term ${snapshot.term.number} again`,
     detail: { enrollmentId: card.enrollmentId, termId: card.termId },
   });
@@ -839,8 +848,10 @@ export const releaseReportCard: TenantRouteHandler<ReleaseReportCardRoute> = asy
 
   // A release is for good, so this is the last chance to notice that a mark
   // was put right and the card still has the old one.
-  await resultsAtRest(db, card.termId);
-  if ((await outdatedCards(db, c.var.school.id, card.termId, [card])).has(id)) {
+  if (!await resultsAtRest(db, card.termId))
+    return c.json(fieldError(["id"], RESULTS_DUE), HttpStatusCodes.UNPROCESSABLE_ENTITY);
+
+  if ((await outdatedCards(db, c.var.school.id, card.termId, [card])).size > 0) {
     return c.json(
       fieldError(["id"], "The results or details on this report card have changed since it was made. Make it again first."),
       HttpStatusCodes.UNPROCESSABLE_ENTITY,
@@ -850,7 +861,7 @@ export const releaseReportCard: TenantRouteHandler<ReleaseReportCardRoute> = asy
   const [updated] = await db
     .update(reportCards)
     .set({ releasedAt: new Date() })
-    .where(eq(reportCards.id, id))
+    .where(eq(reportCards.id, card.id))
     .returning();
 
   await recordAudit(db, {

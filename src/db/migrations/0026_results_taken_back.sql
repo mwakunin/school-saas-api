@@ -1,0 +1,1 @@
+ALTER TABLE "terms" ADD COLUMN "results_cleared_at" timestamp with time zone;

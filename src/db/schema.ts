@@ -337,6 +337,14 @@ export const terms = pgTable("terms", {
   startsOn: date().notNull(),
   endsOn: date().notNull(),
   isCurrent: boolean().default(false).notNull(),
+  /*
+   * Since when a subject is missing from the results because its marks were
+   * taken back. Null once they are worked out again.
+   *
+   * Without it a missing subject looks the same as one that was never marked,
+   * and a report card made in between would leave it out for good.
+   */
+  resultsClearedAt: timestamp({ withTimezone: true }),
 }, t => [
   /*
    * At most one current term per school, enforced here rather than by the

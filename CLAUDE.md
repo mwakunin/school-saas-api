@@ -170,6 +170,7 @@ export const terms = pgTable('terms', {
   startsOn: date('starts_on').notNull(),
   endsOn: date('ends_on').notNull(),
   isCurrent: boolean('is_current').default(false).notNull(),
+  resultsClearedAt: timestamp('results_cleared_at'),  // a subject was taken back; null once worked out again
 }, (t) => [unique().on(t.academicYearId, t.number)]);
 
 // stable definition: "Grade 4". persists across years.
@@ -440,7 +441,7 @@ export const reportCards = pgTable('report_cards', {
 
 **Position is derived and derived late.** Class rank is the most contested number on a Kenyan report card. Compute before the card is made, store in the snapshot, never recompute once it is released. Gate on `schools.showsPositions` — some schools have moved away from publishing positions under CBE, and where they have, the rank is **absent from the snapshot entirely** rather than hidden one query away from a screen that decides to show it.
 
-**A card freezes when it is released, not when it is made.** Until then it is a draft: it prints with NOT RELEASED across it, its code finds nothing, and `POST /report-cards/{id}/remake` makes it again from the results as they are now, keeping what people wrote on it. The list says which cards would come out different (`isOutdated`), and those cannot be released until they are made again. One corrected mark can move everybody's position, so that is often the whole class. From the release on, a trigger refuses any change to the snapshot, and refuses to take the release back. The comments and the attendance stop then too (`PATCH /report-cards/{id}`), because the parents have it. Reprinting a 2026 report card in 2028 produces the same page.
+**A card freezes when it is released, not when it is made.** Until then it is a draft: it prints with NOT RELEASED across it, its code finds nothing, and `POST /report-cards/{id}/remake` makes it again from the results as they are now, keeping what people wrote on it. The list says which cards would come out different (`isOutdated`), and those cannot be released until they are made again. Taking an assessment back clears its subject from the results, and until they are worked out again (`terms.results_cleared_at`) no card of that term is made or released: it would leave the subject out for good. One corrected mark can move everybody's position, so that is often the whole class. From the release on, a trigger refuses any change to the snapshot, and refuses to take the release back. The comments and the attendance stop then too (`PATCH /report-cards/{id}`), because the parents have it. Reprinting a 2026 report card in 2028 produces the same page.
 
 Report card layout that works: competency breakdown as the body, exam mean and position in a summary strip. Both audiences get what they came for.
 

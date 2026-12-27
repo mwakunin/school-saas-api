@@ -26,14 +26,24 @@ import type { ReportCardSnapshot } from "./assessment";
 import { schoolHeading } from "./printed-documents";
 
 /**
- * Holds a term's results still until the request is done.
+ * Holds a term's results still until the request is done, and says whether
+ * they are all there. They are not from when an assessment is taken back until
+ * they are worked out again: its subject is gone from them, and a card made or
+ * released in between would leave it out for good.
  *
- * `computeTermResults` has the same row while it rewrites them. A card made
+ * `computeTermResults` has the term's row while it rewrites them. A card made
  * across the end of that would have the old means over the new levels, and one
- * released across it would be a second out of date for good.
+ * released across it would be a second out of date for good. The school's row
+ * is held for the same reason: it says whether positions are printed at all.
  */
-export async function resultsAtRest(db: AppDb, termId: string): Promise<void> {
-  await db.select({ id: terms.id }).from(terms).where(eq(terms.id, termId)).for("share");
+export async function resultsAtRest(db: AppDb, termId: string): Promise<boolean> {
+  const [term] = await db
+    .select({ clearedAt: terms.resultsClearedAt })
+    .from(terms)
+    .innerJoin(schools, eq(terms.schoolId, schools.id))
+    .where(eq(terms.id, termId))
+    .for("share");
+  return term.clearedAt === null;
 }
 
 /**
@@ -125,13 +135,15 @@ export async function reportCardsNow(
       ))
       // Strand by strand, since a sub-strand's own sequence starts again in
       // each. Two with the same sequence go by title, as they do in the
-      // curriculum, and two judgements of one sub-strand by their day.
+      // curriculum, and two judgements of one sub-strand by their day. The ids
+      // settle whatever is left, so that the same marks always read the same.
       .orderBy(
         asc(sql`coalesce(${strand.sequence}, ${competencies.sequence})`),
         asc(sql`coalesce(${strand.title}, ${competencies.title})`),
         asc(strand.id),
         asc(competencies.sequence),
         asc(competencies.title),
+        asc(competencies.id),
         asc(assessments.administeredOn),
         asc(assessments.id),
       ),
@@ -196,6 +208,11 @@ export async function reportCardsNow(
   }));
 }
 
+/** All that a card says: not when it was made, nor the numbers its subjects are put in order by. */
+function wordsOf({ finalisedAt: _made, learningAreas, ...rest }: ReportCardSnapshot) {
+  return { ...rest, learningAreas: learningAreas.map(({ sequence: _place, ...area }) => area) };
+}
+
 /**
  * Which of a term's cards would say something else if they were made now: a
  * mark was put right, a name was corrected, the class next door was marked
@@ -214,8 +231,7 @@ export async function outdatedCards(
   const now = await reportCardsNow(db, schoolId, termId, waiting.map(card => card.enrollmentId));
 
   return new Set(waiting.flatMap((card) => {
-    const { finalisedAt: _made, ...said } = card.snapshot as ReportCardSnapshot;
-    const { finalisedAt: _now, ...says } = now.get(card.enrollmentId) ?? { finalisedAt: null };
-    return isDeepStrictEqual(said, says) ? [] : [card.id];
+    const made = now.get(card.enrollmentId);
+    return made && isDeepStrictEqual(wordsOf(card.snapshot as ReportCardSnapshot), wordsOf(made)) ? [] : [card.id];
   }));
 }
