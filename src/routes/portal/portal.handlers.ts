@@ -442,10 +442,14 @@ export const childFees: TenantRouteHandler<ChildFeesRoute> = async (c) => {
     .where(eq(payments.studentId, id))
     .orderBy(desc(payments.receivedAt));
 
+  // One row: the policy on `schools` is `id = app_current_school()`.
+  const [school] = await db.select({ paybill: schools.mpesaShortcode }).from(schools).limit(1);
+
   return c.json({
     balanceCents: balance?.balanceCents ?? 0,
     billedCents: balance?.billedCents ?? 0,
     paidCents: balance?.paidCents ?? 0,
+    payToPaybill: school.paybill,
     // The admission number IS the M-Pesa account reference (§5.3). Showing it
     // beside the balance is the cheapest thing we can do about the unmatched
     // queue: most of what lands there is a reference typed from memory.

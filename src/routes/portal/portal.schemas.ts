@@ -85,6 +85,8 @@ export const childFeesSchema = toZodV4SchemaTyped(
     balanceCents: z.number().int(),
     billedCents: z.number().int(),
     paidCents: z.number().int(),
+    /** The school's own M-Pesa number, or null where it has none. */
+    payToPaybill: z.string().nullable(),
     /** The M-Pesa account reference, so a parent can pay from this screen. */
     payToAccount: z.string(),
     invoices: z.array(z.object({

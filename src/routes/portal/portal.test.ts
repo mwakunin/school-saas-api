@@ -388,6 +388,22 @@ describe("parent portal", () => {
       expect(fees.invoices).toMatchObject([{ termNumber: 1, year: 2026, lines: [{ description: "Tuition", amountCents: 1_500_000 }] }]);
     });
 
+    it("says which M-Pesa number to pay to, this school's own or none", async () => {
+      const ctx = await seed("alpha");
+      await makeSchool({ subdomain: "beta" });
+      await db.update(schools).set({ mpesaShortcode: "600999" }).where(eq(schools.subdomain, "beta"));
+      const phone = nextPhone();
+      const { children: [mine] } = await ctx.family(phone, ["2026/001"]);
+      const parent = await guardianLogin(ctx.school.id, phone);
+      await post("/portal/claim", {}, jsonHeaders("alpha", parent));
+      const paybill = async () =>
+        (await (await app.request(`/portal/children/${mine.id}/fees`, { headers: tenantHeaders("alpha", parent) })).json()).payToPaybill;
+
+      expect(await paybill()).toBeNull();
+      await db.update(schools).set({ mpesaShortcode: "600123" }).where(eq(schools.id, ctx.school.id));
+      expect(await paybill()).toBe("600123");
+    });
+
     it("shows a bill that adds up, while a charge is being added to it", async () => {
       const ctx = await seed("alpha");
       const phone = nextPhone();
