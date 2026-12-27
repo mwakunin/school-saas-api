@@ -1,4 +1,5 @@
-import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
@@ -26,7 +27,7 @@ import { recordAudit } from "@/lib/audit";
 import { todayInBusinessZone } from "@/lib/dates";
 import { isForeignKeyViolation, isUniqueViolation } from "@/lib/db-errors";
 import { sendPdf } from "@/lib/pdf";
-import { certificateDocument, reportCardDocument, schoolHeading } from "@/lib/printed-documents";
+import { certificateDocument, classReportCardsDocument, reportCardDocument, schoolHeading } from "@/lib/printed-documents";
 import { mintVerificationCode, qrSvgFor, verificationUrlFor } from "@/lib/verification";
 
 import type {
@@ -36,6 +37,7 @@ import type {
   GetAssessmentRoute,
   GetCertificatePdfRoute,
   GetCertificateRoute,
+  GetClassReportCardsPdfRoute,
   GetReportCardPdfRoute,
   GetReportCardRoute,
   IssueCertificateRoute,
@@ -48,6 +50,8 @@ import type {
   ReleaseReportCardRoute,
   SaveScoresRoute,
   UnpublishAssessmentRoute,
+  UpdateAssessmentRoute,
+  UpdateReportCardRoute,
 } from "./assessment.routes";
 
 /** Field-level 422, shaped like the one `defaultHook` produces for Zod. */
@@ -149,6 +153,65 @@ export const getAssessment: TenantRouteHandler<GetAssessmentRoute> = async (c) =
   }
 
   return c.json(detail, HttpStatusCodes.OK);
+};
+
+export const updateAssessment: TenantRouteHandler<UpdateAssessmentRoute> = async (c) => {
+  const { id } = c.req.valid("param");
+  const { weight, ...changes } = c.req.valid("json");
+  const db = c.var.db;
+
+  // Locked for the reason `saveScores` locks it: neither a publish nor a mark
+  // may land between these checks and the change.
+  const [assessment] = await db
+    .select({ maxScore: assessments.maxScore, publishedAt: assessments.publishedAt })
+    .from(assessments)
+    .where(eq(assessments.id, id))
+    .for("update");
+
+  if (!assessment) {
+    return c.json(
+      { message: HttpStatusPhrases.NOT_FOUND },
+      HttpStatusCodes.NOT_FOUND,
+    );
+  }
+
+  if (assessment.publishedAt) {
+    return c.json(
+      { message: "This assessment is published. Withdraw it before changing it." },
+      HttpStatusCodes.CONFLICT,
+    );
+  }
+
+  const { maxScore } = changes;
+
+  if (maxScore !== undefined && maxScore !== assessment.maxScore) {
+    const [entered] = await db
+      .select({
+        highest: sql<string | null>`max(${assessmentScores.rawScore})`,
+        judged: sql<boolean>`coalesce(bool_or(${assessmentScores.level} is not null), false)`,
+      })
+      .from(assessmentScores)
+      .where(eq(assessmentScores.assessmentId, id));
+
+    const highest = entered.highest === null ? null : Number(entered.highest);
+
+    // Marks need a total and levels have none, so what is entered decides which this stays.
+    const problem = maxScore === null
+      ? highest !== null && "It has marks already, so it needs a total"
+      : highest !== null && highest > maxScore
+        ? `Somebody already has ${highest}, so the total cannot be ${maxScore}`
+        : assessment.maxScore === null && entered.judged && "It has levels already, so it cannot have a total";
+
+    if (problem)
+      return c.json(fieldError(["maxScore"], problem), HttpStatusCodes.UNPROCESSABLE_ENTITY);
+  }
+
+  await db
+    .update(assessments)
+    .set({ ...changes, weight: typeof weight === "number" ? String(weight) : weight })
+    .where(eq(assessments.id, id));
+
+  return c.json((await assessmentDetail(db, id))!, HttpStatusCodes.OK);
 };
 
 export const saveScores: TenantRouteHandler<SaveScoresRoute> = async (c) => {
@@ -582,6 +645,7 @@ export const finaliseReportCard: TenantRouteHandler<FinaliseReportCardRoute> = a
 
   // The per-sub-strand breakdown, which is the BODY of a CBE report card —
   // the mean and the position are the summary strip above it.
+  const strand = alias(competencies, "strand");
   const breakdown = await db
     .select({
       learningAreaId: assessments.learningAreaId,
@@ -593,13 +657,15 @@ export const finaliseReportCard: TenantRouteHandler<FinaliseReportCardRoute> = a
     .from(assessmentScores)
     .innerJoin(assessments, eq(assessmentScores.assessmentId, assessments.id))
     .innerJoin(competencies, eq(assessmentScores.competencyId, competencies.id))
+    .leftJoin(strand, eq(competencies.parentId, strand.id))
     .where(and(
       eq(assessmentScores.enrollmentId, body.enrollmentId),
       eq(assessments.termId, body.termId),
       isNotNull(assessments.publishedAt),
       isNotNull(assessmentScores.level),
     ))
-    .orderBy(asc(competencies.sequence));
+    // Strand by strand, since a sub-strand's own sequence starts again in each.
+    .orderBy(asc(sql`coalesce(${strand.sequence}, ${competencies.sequence})`), asc(strand.id), asc(competencies.sequence));
 
   const byArea = new Map<string, typeof breakdown>();
   for (const row of breakdown) {
@@ -705,6 +771,62 @@ export const finaliseReportCard: TenantRouteHandler<FinaliseReportCardRoute> = a
   }
 };
 
+export const updateReportCard: TenantRouteHandler<UpdateReportCardRoute> = async (c) => {
+  const { id } = c.req.valid("param");
+  const changes = c.req.valid("json");
+  const db = c.var.db;
+
+  // Locked, so a release cannot land between the check and the change: a card
+  // the parents have does not change under them.
+  const [card] = await db
+    .select({
+      attendancePresent: reportCards.attendancePresent,
+      attendanceTotal: reportCards.attendanceTotal,
+      releasedAt: reportCards.releasedAt,
+      classTeacherId: streams.classTeacherId,
+    })
+    .from(reportCards)
+    .innerJoin(enrollments, eq(reportCards.enrollmentId, enrollments.id))
+    .innerJoin(streams, eq(enrollments.streamId, streams.id))
+    .where(eq(reportCards.id, id))
+    .for("update", { of: reportCards });
+
+  if (!card)
+    return c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND);
+
+  if (!c.var.membership.roles.includes("admin")) {
+    const refused = card.classTeacherId !== c.var.user!.id
+      ? "Only the class teacher and the head write on this class's report cards"
+      : changes.headComment !== undefined && "Only the head writes the head's comment";
+    if (refused)
+      return c.json({ message: refused }, HttpStatusCodes.FORBIDDEN);
+  }
+
+  if (card.releasedAt) {
+    return c.json(
+      { message: "The parents have this report card already, so it cannot be changed" },
+      HttpStatusCodes.CONFLICT,
+    );
+  }
+
+  const { attendancePresent: present, attendanceTotal: total } = { ...card, ...changes };
+  if ((present === null) !== (total === null)) {
+    return c.json(
+      fieldError(["attendanceTotal"], "Give both attendance figures or neither — a count with no total says nothing"),
+      HttpStatusCodes.UNPROCESSABLE_ENTITY,
+    );
+  }
+  if (present !== null && total !== null && present > total) {
+    return c.json(
+      fieldError(["attendancePresent"], "A child cannot attend more days than the term had"),
+      HttpStatusCodes.UNPROCESSABLE_ENTITY,
+    );
+  }
+
+  const [updated] = await db.update(reportCards).set(changes).where(eq(reportCards.id, id)).returning();
+  return c.json(updated, HttpStatusCodes.OK);
+};
+
 export const releaseReportCard: TenantRouteHandler<ReleaseReportCardRoute> = async (c) => {
   const { id } = c.req.valid("param");
   const db = c.var.db;
@@ -747,6 +869,7 @@ export const releaseReportCard: TenantRouteHandler<ReleaseReportCardRoute> = asy
     entityType: "report_card",
     entityId: updated.id,
     summary: "Released a report card to guardians",
+    detail: { enrollmentId: updated.enrollmentId },
   });
 
   return c.json(updated, HttpStatusCodes.OK);
@@ -798,12 +921,37 @@ export const getReportCardPdf: TenantRouteHandler<GetReportCardPdfRoute> = async
   return sendPdf(c, await reportCardDocument(c.var.db, card));
 };
 
+export const getClassReportCardsPdf: TenantRouteHandler<GetClassReportCardsPdfRoute> = async (c) => {
+  const { termId, streamId } = c.req.valid("query");
+
+  const cards = await c.var.db
+    .select(getTableColumns(reportCards))
+    .from(reportCards)
+    .innerJoin(enrollments, eq(reportCards.enrollmentId, enrollments.id))
+    .innerJoin(students, eq(enrollments.studentId, students.id))
+    .where(and(eq(reportCards.termId, termId), eq(enrollments.streamId, streamId)))
+    .orderBy(asc(students.familyName), asc(students.givenName));
+
+  if (cards.length === 0)
+    return c.json({ message: "No report cards are made for this class in this term yet" }, HttpStatusCodes.NOT_FOUND);
+
+  return sendPdf(c, await classReportCardsDocument(c.var.db, cards));
+};
+
 export const listReportCards: TenantRouteHandler<ListReportCardsRoute> = async (c) => {
   const query = c.req.valid("query");
 
   const filters = [eq(reportCards.termId, query.termId)];
   if (query.releasedOnly)
     filters.push(isNotNull(reportCards.releasedAt));
+  if (query.enrollmentId)
+    filters.push(eq(reportCards.enrollmentId, query.enrollmentId));
+  if (query.streamId) {
+    filters.push(inArray(
+      reportCards.enrollmentId,
+      c.var.db.select({ id: enrollments.id }).from(enrollments).where(eq(enrollments.streamId, query.streamId)),
+    ));
+  }
 
   const rows = await c.var.db
     .select()

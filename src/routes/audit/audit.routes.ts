@@ -49,6 +49,8 @@ export const listAudit = createRoute({
         entries: z.array(createSelectSchema(auditLog).extend({
           /** Who did it, resolved — an opaque id answers nobody's question. */
           actorName: z.string().nullable(),
+          /** The child it is about, when it is about one. */
+          pupil: z.object({ id: z.uuid(), name: z.string(), admissionNumber: z.string() }).nullable(),
         })),
         total: z.number().int(),
       })),

@@ -14,6 +14,8 @@ export const membershipRole = z.enum(["admin", "bursar", "teacher", "guardian"])
 
 export const meSchema = toZodV4SchemaTyped(
   z.object({
+    /** So a page can open on what is theirs, such as the class they teach. */
+    userId: z.string(),
     name: z.string(),
     /** Every role they hold here: a teacher may also be a parent. */
     roles: z.array(membershipRole),

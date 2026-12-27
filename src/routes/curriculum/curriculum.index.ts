@@ -18,6 +18,7 @@ router
   .openapi(routes.updateArea, handlers.updateArea)
   .openapi(routes.removeArea, handlers.removeArea)
   .openapi(routes.addCompetency, handlers.addCompetency)
+  .openapi(routes.updateCompetency, handlers.updateCompetency)
   .openapi(routes.removeCompetency, handlers.removeCompetency);
 
 export default router;

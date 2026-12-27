@@ -19,6 +19,9 @@ import {
   selectSchoolSchema,
   selectStreamSchema,
   selectTermSchema,
+  updateAcademicYearSchema,
+  updateSchoolSchema,
+  updateStreamSchema,
   updateTermSchema,
 } from "./academic.schemas";
 
@@ -63,6 +66,26 @@ export const getSchool = createRoute({
   },
 });
 
+export const updateSchool = createRoute({
+  tags,
+  method: "patch",
+  path: "/school",
+  summary: "Change the school's own details",
+  description:
+    "What documents printed from now on say about the school. Report cards and "
+    + "certificates already finalised keep what they were finalised with.",
+  middleware: [adminOnly],
+  request: { body: jsonContentRequired(updateSchoolSchema, "The changes") },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(selectSchoolSchema, "The school"),
+    [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
+      createErrorSchema(updateSchoolSchema),
+      "Validation error",
+    ),
+    ...errorResponses,
+  },
+});
+
 export const listAcademicYears = createRoute({
   tags,
   method: "get",
@@ -92,6 +115,33 @@ export const createAcademicYear = createRoute({
     [HttpStatusCodes.CONFLICT]: jsonContent(notFoundSchema, "That year already exists"),
     [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
       createErrorSchema(createAcademicYearSchema),
+      "Validation error",
+    ),
+    ...errorResponses,
+  },
+});
+
+export const updateAcademicYear = createRoute({
+  tags,
+  method: "patch",
+  path: "/academic-years/{id}",
+  summary: "Make a year the current one",
+  description:
+    "A school sets the next year up while this one is still running, and moves "
+    + "to it on the day. Clears the flag on the year that had it.",
+  middleware: [adminOnly],
+  request: {
+    params: IdUUIDParamsSchema,
+    body: jsonContentRequired(updateAcademicYearSchema, "The change"),
+  },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(selectAcademicYearSchema, "The year, now current"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(
+      createMessageObjectSchema("Another year was made current a moment ago"),
+      "Two requests raced to make a year current",
+    ),
+    [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
+      createErrorSchema(updateAcademicYearSchema),
       "Validation error",
     ),
     ...errorResponses,
@@ -224,7 +274,34 @@ export const createStream = createRoute({
   },
 });
 
+export const updateStream = createRoute({
+  tags,
+  method: "patch",
+  path: "/streams/{id}",
+  summary: "Rename a class, or change its teacher",
+  middleware: [adminOnly],
+  request: {
+    params: IdUUIDParamsSchema,
+    body: jsonContentRequired(updateStreamSchema, "The changes"),
+  },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(selectStreamSchema, "The class"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(
+      createMessageObjectSchema("That grade already has a class by this name for the year"),
+      "The name is taken",
+    ),
+    [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
+      createErrorSchema(updateStreamSchema),
+      "Validation error, or the teacher is not on the school's staff",
+    ),
+    ...errorResponses,
+  },
+});
+
 export type GetSchoolRoute = typeof getSchool;
+export type UpdateSchoolRoute = typeof updateSchool;
+export type UpdateAcademicYearRoute = typeof updateAcademicYear;
+export type UpdateStreamRoute = typeof updateStream;
 export type ListAcademicYearsRoute = typeof listAcademicYears;
 export type CreateAcademicYearRoute = typeof createAcademicYear;
 export type ListTermsRoute = typeof listTerms;

@@ -18,6 +18,7 @@ import type {
   RemoveCompetencyRoute,
   SeedRoute,
   UpdateAreaRoute,
+  UpdateCompetencyRoute,
 } from "./curriculum.routes";
 
 /** Field-level 422, shaped like the one `defaultHook` produces for Zod. */
@@ -359,6 +360,26 @@ export const addCompetency: TenantRouteHandler<AddCompetencyRoute> = async (c) =
   }
 
   return c.json((await areaDetail(db, id))!, HttpStatusCodes.CREATED);
+};
+
+export const updateCompetency: TenantRouteHandler<UpdateCompetencyRoute> = async (c) => {
+  const { id } = c.req.valid("param");
+  const db = c.var.db;
+
+  const [updated] = await db
+    .update(competencies)
+    .set(c.req.valid("json"))
+    .where(eq(competencies.id, id))
+    .returning({ areaId: competencies.learningAreaId });
+
+  if (!updated) {
+    return c.json(
+      { message: HttpStatusPhrases.NOT_FOUND },
+      HttpStatusCodes.NOT_FOUND,
+    );
+  }
+
+  return c.json((await areaDetail(db, updated.areaId))!, HttpStatusCodes.OK);
 };
 
 export const removeCompetency: TenantRouteHandler<RemoveCompetencyRoute> = async (c) => {

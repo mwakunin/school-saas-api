@@ -21,6 +21,29 @@ export const selectSchoolSchema = toZodV4SchemaTyped(
   rawSelectSchool.omit({ mpesaCredentials: true, mpesaCallbackToken: true }),
 );
 
+/** Empty text and null both take a detail away. */
+const detail = (max: number) => z.string().trim().max(max).transform(text => text || null).nullable().optional();
+
+/**
+ * What a school prints about itself, and whether it ranks its pupils.
+ *
+ * The subdomain and the status are not here: the address is on every bookmark
+ * and printed code, and the status is between the school and the operator.
+ */
+export const updateSchoolSchema = toZodV4SchemaTyped(
+  z.object({
+    name: z.string().trim().min(2).max(200).optional(),
+    county: detail(100),
+    postalAddress: detail(200),
+    phone: detail(30),
+    email: z.union([z.literal("").transform(() => null), z.email()]).nullable().optional(),
+    showsPositions: z.boolean().optional(),
+  }).refine(
+    v => Object.values(v).some(x => x !== undefined),
+    { message: "No updates provided" },
+  ),
+);
+
 export const selectAcademicYearSchema = toZodV4SchemaTyped(rawSelectAcademicYear);
 export const selectTermSchema = toZodV4SchemaTyped(rawSelectTerm);
 export const selectGradeLevelSchema = toZodV4SchemaTyped(rawSelectGradeLevel);
@@ -47,6 +70,23 @@ export const createStreamSchema = toZodV4SchemaTyped(
     name: z.string().min(1).max(50),
     classTeacherId: z.string().optional(),
   }),
+);
+
+/** A class keeps its grade and its year: its pupils' marks and bills are filed under both. */
+export const updateStreamSchema = toZodV4SchemaTyped(
+  z.object({
+    name: z.string().trim().min(1).max(50).optional(),
+    /** Null for a class with no teacher yet. */
+    classTeacherId: z.string().nullable().optional(),
+  }).refine(
+    v => Object.values(v).some(x => x !== undefined),
+    { message: "No updates provided" },
+  ),
+);
+
+/** Only ever `true`: a year stops being the current one when another becomes it. */
+export const updateAcademicYearSchema = toZodV4SchemaTyped(
+  z.object({ isCurrent: z.literal(true) }),
 );
 
 export const createAcademicYearSchema = toZodV4SchemaTyped(

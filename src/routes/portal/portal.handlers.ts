@@ -10,11 +10,13 @@ import {
   enrollments,
   gradeLevels,
   guardians,
+  invoiceLines,
   invoices,
   learningAreas,
   memberships,
   payments,
   reportCards,
+  schools,
   streams,
   studentGuardians,
   students,
@@ -314,11 +316,14 @@ export const childResults: TenantRouteHandler<ChildResultsRoute> = async (c) => 
       name: learningAreas.name,
       meanScore: termResults.meanScore,
       overallLevel: termResults.overallLevel,
-      streamPosition: termResults.streamPosition,
-      outOf: termResults.outOf,
+      // Ranked for every school when results are worked out. One that does not
+      // publish positions must not have them reach a parent this way either.
+      streamPosition: sql<number | null>`case when ${schools.showsPositions} then ${termResults.streamPosition} end`,
+      outOf: sql<number | null>`case when ${schools.showsPositions} then ${termResults.outOf} end`,
       sequence: learningAreas.sequence,
     })
     .from(termResults)
+    .innerJoin(schools, eq(termResults.schoolId, schools.id))
     .innerJoin(enrollments, eq(termResults.enrollmentId, enrollments.id))
     .innerJoin(terms, eq(termResults.termId, terms.id))
     .innerJoin(academicYears, eq(terms.academicYearId, academicYears.id))
@@ -375,6 +380,8 @@ export const childReportCards: TenantRouteHandler<ChildReportCardsRoute> = async
       snapshot: reportCards.snapshot,
       classTeacherComment: reportCards.classTeacherComment,
       headComment: reportCards.headComment,
+      attendancePresent: reportCards.attendancePresent,
+      attendanceTotal: reportCards.attendanceTotal,
       verificationCode: reportCards.verificationCode,
     })
     .from(reportCards)
@@ -388,16 +395,11 @@ export const childReportCards: TenantRouteHandler<ChildReportCardsRoute> = async
     .orderBy(desc(reportCards.releasedAt));
 
   return c.json(
-    rows.map(row => ({
-      id: row.id,
-      termId: row.termId,
+    rows.map(({ verificationCode, ...row }) => ({
+      ...row,
       releasedAt: row.releasedAt!.toISOString(),
       snapshot: row.snapshot as Record<string, unknown>,
-      classTeacherComment: row.classTeacherComment,
-      headComment: row.headComment,
-      verificationUrl: row.verificationCode
-        ? verificationUrlFor(row.verificationCode)
-        : null,
+      verificationUrl: verificationCode ? verificationUrlFor(verificationCode) : null,
     })),
     HttpStatusCodes.OK,
   );
@@ -417,10 +419,22 @@ export const childFees: TenantRouteHandler<ChildFeesRoute> = async (c) => {
   const balance = balances.get(id);
 
   const billed = await db
-    .select()
+    .select({ invoice: invoices, termNumber: terms.number, year: academicYears.year })
     .from(invoices)
+    .innerJoin(terms, eq(invoices.termId, terms.id))
+    .innerJoin(academicYears, eq(terms.academicYearId, academicYears.id))
     .where(eq(invoices.studentId, id))
     .orderBy(desc(invoices.issuedOn));
+
+  const lines = await db
+    .select({
+      invoiceId: invoiceLines.invoiceId,
+      description: invoiceLines.description,
+      amountCents: invoiceLines.amountCents,
+    })
+    .from(invoiceLines)
+    .innerJoin(invoices, eq(invoiceLines.invoiceId, invoices.id))
+    .where(eq(invoices.studentId, id));
 
   const received = await db
     .select()
@@ -436,9 +450,14 @@ export const childFees: TenantRouteHandler<ChildFeesRoute> = async (c) => {
     // beside the balance is the cheapest thing we can do about the unmatched
     // queue: most of what lands there is a reference typed from memory.
     payToAccount: child.admissionNumber,
-    invoices: billed.map(i => ({
+    invoices: billed.map(({ invoice: i, termNumber, year }) => ({
       id: i.id,
       termId: i.termId,
+      termNumber,
+      year,
+      lines: lines
+        .filter(line => line.invoiceId === i.id)
+        .map(({ description, amountCents }) => ({ description, amountCents })),
       totalCents: i.totalCents,
       issuedOn: i.issuedOn,
       dueOn: i.dueOn,

@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, ilike, inArray, isNull, or } from "drizzle-orm";
+import { and, asc, count, desc, eq, gte, ilike, inArray, isNull, lte, or } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
@@ -13,6 +13,7 @@ import {
   streams,
   studentGuardians,
   students,
+  terms,
   user,
 } from "@/db/schema";
 import { recordAudit } from "@/lib/audit";
@@ -35,6 +36,7 @@ import type {
   ListGuardiansRoute,
   ListRoute,
   ReadmitRoute,
+  RollRoute,
   UnlinkGuardianAccountRoute,
   UnlinkGuardianRoute,
   UpdateGuardianLinkRoute,
@@ -294,6 +296,48 @@ export const list: TenantRouteHandler<ListRoute> = async (c) => {
   }));
 
   return c.json({ students: list, total }, HttpStatusCodes.OK);
+};
+
+export const roll: TenantRouteHandler<RollRoute> = async (c) => {
+  const { id } = c.req.valid("param");
+  const { termId } = c.req.valid("query");
+  const db = c.var.db;
+
+  const [found] = await db
+    .select({ startsOn: terms.startsOn, endsOn: terms.endsOn })
+    .from(terms)
+    .innerJoin(streams, eq(streams.academicYearId, terms.academicYearId))
+    .where(and(eq(terms.id, termId), eq(streams.id, id)));
+
+  if (!found) {
+    return c.json(
+      { message: "No such class in that term's year" },
+      HttpStatusCodes.NOT_FOUND,
+    );
+  }
+
+  // Overlap, as `computeTermResults` has it: the two must agree on who is owed a report.
+  const rows = await db
+    .select({
+      enrollmentId: enrollments.id,
+      studentId: students.id,
+      admissionNumber: students.admissionNumber,
+      givenName: students.givenName,
+      middleNames: students.middleNames,
+      familyName: students.familyName,
+      startedOn: enrollments.startedOn,
+      endedOn: enrollments.endedOn,
+    })
+    .from(enrollments)
+    .innerJoin(students, eq(enrollments.studentId, students.id))
+    .where(and(
+      eq(enrollments.streamId, id),
+      lte(enrollments.startedOn, found.endsOn),
+      or(isNull(enrollments.endedOn), gte(enrollments.endedOn, found.startsOn)),
+    ))
+    .orderBy(asc(students.familyName), asc(students.givenName), asc(enrollments.startedOn));
+
+  return c.json(rows, HttpStatusCodes.OK);
 };
 
 export const getOne: TenantRouteHandler<GetOneRoute> = async (c) => {

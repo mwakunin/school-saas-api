@@ -17,6 +17,7 @@ import {
   learningAreaSchema,
   seedCurriculumSchema,
   seedResultSchema,
+  updateCompetencySchema,
   updateLearningAreaSchema,
 } from "./curriculum.schemas";
 
@@ -168,6 +169,30 @@ export const addCompetency = createRoute({
   },
 });
 
+export const updateCompetency = createRoute({
+  tags,
+  method: "patch",
+  path: "/competencies/{id}",
+  summary: "Correct a strand",
+  description:
+    "For putting the school's own wording where a placeholder is, which has to "
+    + "work after the strand has been assessed too. A finalised report card "
+    + "keeps the words it was printed with.",
+  middleware: [adminOnly],
+  request: {
+    params: IdUUIDParamsSchema,
+    body: jsonContentRequired(updateCompetencySchema, "The fields to change"),
+  },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(learningAreaDetailSchema, "The area"),
+    [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
+      createErrorSchema(updateCompetencySchema),
+      "Validation error",
+    ),
+    ...errorResponses,
+  },
+});
+
 export const removeCompetency = createRoute({
   tags,
   method: "delete",
@@ -196,4 +221,5 @@ export type CreateAreaRoute = typeof createArea;
 export type UpdateAreaRoute = typeof updateArea;
 export type RemoveAreaRoute = typeof removeArea;
 export type AddCompetencyRoute = typeof addCompetency;
+export type UpdateCompetencyRoute = typeof updateCompetency;
 export type RemoveCompetencyRoute = typeof removeCompetency;

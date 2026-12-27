@@ -17,13 +17,16 @@ router.use(withMembership);
 
 router
   .openapi(routes.getSchool, handlers.getSchool)
+  .openapi(routes.updateSchool, handlers.updateSchool)
   .openapi(routes.listAcademicYears, handlers.listAcademicYears)
   .openapi(routes.createAcademicYear, handlers.createAcademicYear)
+  .openapi(routes.updateAcademicYear, handlers.updateAcademicYear)
   .openapi(routes.listTerms, handlers.listTerms)
   .openapi(routes.createTerm, handlers.createTerm)
   .openapi(routes.updateTerm, handlers.updateTerm)
   .openapi(routes.listGradeLevels, handlers.listGradeLevels)
   .openapi(routes.listStreams, handlers.listStreams)
-  .openapi(routes.createStream, handlers.createStream);
+  .openapi(routes.createStream, handlers.createStream)
+  .openapi(routes.updateStream, handlers.updateStream);
 
 export default router;

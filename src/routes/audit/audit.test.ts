@@ -5,7 +5,7 @@ import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
 import db, { appPool } from "@/db";
-import { auditLog } from "@/db/schema";
+import { auditLog, enrollments } from "@/db/schema";
 import { recordAudit } from "@/lib/audit";
 import { pgErrorCode } from "@/lib/db-errors";
 import {
@@ -101,6 +101,30 @@ describe("audit log", () => {
       expect(reversal.actorId).toBe(ctx.bursar.id);
       expect(reversal.summary).toContain("wrong child");
       expect(reversal.detail.reason).toBe("Recorded against the wrong child");
+    });
+
+    it("names the child an entry is about, however it points at them", async () => {
+      const ctx = await seed("alpha");
+      const headers = jsonHeaders("alpha", ctx.bursar);
+      await post("/payments", { studentId: ctx.student.id, method: "cash", amountCents: 500_000 }, headers);
+      const invoice = await makeInvoice(ctx.school, ctx.student, { totalCents: 1_500_000 });
+      await post(`/invoices/${invoice.id}/void`, { reason: "Raised twice" }, headers);
+      const [placement] = await db.select({ id: enrollments.id }).from(enrollments).where(eq(enrollments.studentId, ctx.student.id));
+      const entry = { schoolId: ctx.school.id, entityType: "report_card", summary: "Released a report card" };
+      await db.insert(auditLog).values([
+        { ...entry, action: "report_card.released", detail: { enrollmentId: placement.id } },
+        { ...entry, action: "sms.queued" },
+      ]);
+
+      const { entries } = await (await app.request("/audit-log", { headers: tenantHeaders("alpha", ctx.admin) })).json();
+      const named = Object.fromEntries(entries.map((e: { action: string; pupil: { admissionNumber: string } | null }) => [e.action, e.pupil?.admissionNumber ?? null]));
+
+      expect(named).toEqual({
+        "payment.recorded": "2026/001",
+        "invoice.voided": "2026/001",
+        "report_card.released": "2026/001",
+        "sms.queued": null,
+      });
     });
 
     it("records the invoice void alongside it", async () => {

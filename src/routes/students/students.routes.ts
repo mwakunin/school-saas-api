@@ -20,6 +20,8 @@ import {
   linkGuardianSchema,
   listStudentsQuerySchema,
   readmitStudentSchema,
+  rollEntrySchema,
+  rollQuerySchema,
   selectGuardianSchema,
   studentDetailSchema,
   studentListItemSchema,
@@ -56,6 +58,27 @@ const errorResponses = {
   ),
   [HttpStatusCodes.FORBIDDEN]: jsonContent(forbiddenSchema, "Wrong role, or school suspended"),
 };
+
+export const roll = createRoute({
+  tags,
+  method: "get",
+  path: "/streams/{id}/roll",
+  summary: "Who was in a class during a term",
+  description:
+    "Everybody placed in it on any day of the term, whoever has left since "
+    + "included: marks, results and report cards are theirs too. `GET /students` "
+    + "answers who is in it today.",
+  middleware: [staffRead],
+  request: { params: IdUUIDParamsSchema, query: rollQuerySchema },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(z.array(rollEntrySchema), "By family name"),
+    [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
+      createErrorSchema(rollQuerySchema),
+      "Validation error",
+    ),
+    ...errorResponses,
+  },
+});
 
 export const list = createRoute({
   tags,
@@ -353,6 +376,7 @@ export type CreateRoute = typeof create;
 export type UpdateRoute = typeof update;
 export type ExitRoute = typeof exitStudent;
 export type ReadmitRoute = typeof readmit;
+export type RollRoute = typeof roll;
 export type EnrollRoute = typeof enroll;
 export const linkGuardianAccount = createRoute({
   tags,

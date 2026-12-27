@@ -74,6 +74,8 @@ export const childReportCardSchema = toZodV4SchemaTyped(
     snapshot: z.record(z.string(), z.unknown()),
     classTeacherComment: z.string().nullable(),
     headComment: z.string().nullable(),
+    attendancePresent: z.number().int().nullable(),
+    attendanceTotal: z.number().int().nullable(),
     verificationUrl: z.string().nullable(),
   }),
 );
@@ -88,7 +90,11 @@ export const childFeesSchema = toZodV4SchemaTyped(
     invoices: z.array(z.object({
       id: z.uuid(),
       termId: z.uuid(),
+      termNumber: z.number().int(),
+      year: z.number().int(),
       totalCents: z.number().int(),
+      /** What it is for, line by line. A negative one takes something off. */
+      lines: z.array(z.object({ description: z.string(), amountCents: z.number().int() })),
       issuedOn: z.string(),
       dueOn: z.string().nullable(),
       voidedAt: z.string().nullable(),

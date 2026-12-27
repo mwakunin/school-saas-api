@@ -24,7 +24,8 @@ import type { SchoolHeading } from "./printed-page";
 
 import { balanceFor } from "./balances";
 import { businessDay, printedDay, todayInBusinessZone } from "./dates";
-import { printedPage, remark, signatures, table } from "./printed-page";
+import { kes } from "./kes";
+import { boundPages, printedPage, remark, signatures, table } from "./printed-page";
 
 /**
  * What each document says on paper.
@@ -62,7 +63,6 @@ const levelRule = (rule: LevelReduction): Content => ({ text: LEVEL_RULES[rule],
 const NOTHING = "–";
 const level = (value: PerformanceLevel | null) => (value ? LEVELS[value] : NOTHING);
 const mark = (value: number | null) => (value === null ? NOTHING : String(value));
-const kes = (cents: number) => `KES ${(cents / 100).toLocaleString("en-US")}`;
 
 export async function reportCardDocument(db: AppDb, card: typeof reportCards.$inferSelect): Promise<PrintedDocument> {
   const snapshot = card.snapshot as ReportCardSnapshot;
@@ -104,6 +104,20 @@ export async function reportCardDocument(db: AppDb, card: typeof reportCards.$in
       ],
       verificationCode: card.verificationCode,
     }),
+  };
+}
+
+/** A class's cards in one document, in the order given. */
+export async function classReportCardsDocument(db: AppDb, cards: (typeof reportCards.$inferSelect)[]): Promise<PrintedDocument> {
+  const documents: PrintedDocument[] = [];
+  for (const card of cards)
+    documents.push(await reportCardDocument(db, card));
+
+  const [{ class: { gradeLevelName, streamName } }] = cards.map(card => card.snapshot as ReportCardSnapshot);
+  const title = `Report cards, ${gradeLevelName} ${streamName}, ${await termName(db, cards[0].termId)}`;
+  return {
+    fileName: title,
+    definition: boundPages(title, documents.map(document => document.definition)),
   };
 }
 

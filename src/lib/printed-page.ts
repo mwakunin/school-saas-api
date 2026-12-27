@@ -1,4 +1,4 @@
-import type { Column, Content, TableCell, TDocumentDefinitions } from "pdfmake/interfaces";
+import type { Column, Content, ContentSection, ContextPageSize, TableCell, TDocumentDefinitions } from "pdfmake/interfaces";
 
 import { verificationUrlFor } from "./verification";
 
@@ -78,6 +78,50 @@ export function printedPage(page: PrintedPage): TDocumentDefinitions {
         ...(verificationCode ? qrColumns(verificationUrlFor(verificationCode)) : [{ width: "*", text: "" }]),
         { width: "auto", margin: [0, 8, 0, 0], text: `Page ${current} of ${count}`, color: GREY, fontSize: 8 },
       ],
+    }),
+  };
+}
+
+/**
+ * Several documents as one, to print together. Each starts on a new page and
+ * keeps its own header, footer and page numbers, so once they are apart
+ * nothing shows they were printed together.
+ */
+export function boundPages(title: string, documents: TDocumentDefinitions[]): TDocumentDefinitions {
+  const [{ pageSize, pageMargins, defaultStyle }] = documents;
+  return {
+    info: { title },
+    pageSize,
+    pageMargins,
+    defaultStyle,
+    content: documents.map(({ content, header, footer, watermark }): ContentSection => {
+      /*
+       * pdfmake counts pages through the whole file. It draws every header and
+       * then every footer, and does both again each time it lays the pages out
+       * afresh, so the headers find out which pages are this document's and a
+       * header after a footer starts over.
+       */
+      let pages: number[] = [];
+      let counted = false;
+      const own = (part: typeof header, page: number, size: ContextPageSize) =>
+        typeof part === "function" ? part(pages.indexOf(page) + 1, pages.length, size) : part;
+
+      return {
+        section: content,
+        watermark: watermark ?? null,
+        header: (page, _, size) => {
+          if (counted) {
+            pages = [];
+            counted = false;
+          }
+          pages.push(page);
+          return own(header, page, size);
+        },
+        footer: (page, _, size) => {
+          counted = true;
+          return own(footer, page, size);
+        },
+      };
     }),
   };
 }

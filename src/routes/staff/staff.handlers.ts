@@ -55,6 +55,7 @@ export const me: TenantRouteHandler<MeRoute> = async (c) => {
   const { id, name } = c.var.school;
 
   return c.json({
+    userId: c.var.user!.id,
     name: c.var.user!.name,
     roles: c.var.membership!.roles,
     school: { id, name },
