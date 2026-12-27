@@ -1,7 +1,9 @@
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { phoneNumber } from "better-auth/plugins";
 import { and, eq, ne } from "drizzle-orm";
+import { randomUUID } from "node:crypto";
 
 import { authDb } from "@/db";
 import * as authSchema from "@/db/auth-schema";
@@ -13,6 +15,7 @@ import { emailEnabled, sendEmail } from "./email";
 import { errorLine, summarizeError } from "./error-summary";
 import { logger } from "./logger";
 import { isDeliverableEmail, normalizeKenyanPhone, PLACEHOLDER_EMAIL_DOMAIN } from "./phone";
+import { countPhoneCode, PHONE_CODE_MINUTES, phoneCodesEnabled, sendPhoneCode } from "./phone-codes";
 import { schoolOrigin, schoolOriginPattern, subdomainFrom } from "./subdomain";
 
 /** Better Auth's own limits, named so the invitation route asks for the same. */
@@ -74,57 +77,35 @@ function resetPage(request: Request | undefined, token: string): string {
   return link.href;
 }
 
-/**
- * Test seam: the most recent OTP issued per phone number. Populated only when
- * NODE_ENV=test, so the suite can drive the real sign-in flow end to end
- * instead of forging session rows and hoping the cookie format matches.
- */
-export const sentOtps = new Map<string, string>();
-
 /** Google sign-in needs both halves of the credential pair, or neither. */
 export const googleEnabled = Boolean(
   env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET,
 );
 
 /**
- * Phone OTP is fully implemented but cannot deliver a code until an SMS
- * provider is wired in `sendOTP` below. It stays dormant rather than removed:
- * the plugin, its columns and its endpoints are all in place, so enabling it
- * is a credentials change, not a code change.
- *
- * The provider here is Africa's Talking (CLAUDE.md §2), and turning this on is
- * what makes guardian sign-in usable — most will never have an email address
- * the school can rely on. It stays off until the SMS module lands, because
- * `sendOTP` silently succeeding while delivering nothing is worse than the
- * method being visibly unavailable.
- */
-export const phoneOtpEnabled = false;
-
-/**
  * Sign-in methods that actually work right now.
  *
- * Email+password always does — it has no external dependency — which is what
- * lets the API boot while SMS is deferred. The check is kept anyway: if
- * someone later disables it without enabling another method, a deployment
- * whose login is silently broken should fail loudly rather than serve traffic
- * nobody can sign in to.
+ * Email+password always does, having no external dependency. The check is kept
+ * anyway: if someone later disables it without enabling another method, a
+ * deployment whose login is silently broken should fail loudly rather than
+ * serve traffic nobody can sign in to.
  */
 export const activeAuthMethods = [
   "email_password",
   ...(googleEnabled ? ["google" as const] : []),
-  ...(phoneOtpEnabled ? ["phone_otp" as const] : []),
+  ...(phoneCodesEnabled ? ["phone_code" as const] : []),
 ];
 
 if (activeAuthMethods.length === 0) {
   throw new Error(
     "No sign-in method is usable, so nobody could authenticate. Enable "
-    + "email+password, configure Google, or wire an SMS provider for phone OTP.",
+    + "email+password, configure Google, or configure Africa's Talking for codes by text.",
   );
 }
 
 /**
- * Email+password is the working method today; Google is enabled when
- * credentials are present; phone+OTP is kept for when SMS is wired.
+ * Email+password always works; Google and codes by text are enabled when their
+ * credentials are present.
  *
  * Phone is the right primary for guardians specifically — it is the number the
  * school already holds, the one fee reminders go to, and the one that pays via
@@ -148,6 +129,50 @@ export const auth = betterAuth({
   }),
 
   logger: { log: logForBetterAuth },
+
+  /*
+   * Off, because `middlewares/rate-limit.ts` already covers every route here
+   * and knows who is calling. Better Auth turns its own on in production, and
+   * unless exactly one address is forwarded to it, it counts everybody
+   * together: three sign-ins every ten seconds, for all schools at once.
+   */
+  rateLimit: { enabled: false },
+
+  /*
+   * No passwords by phone. A code signs the person in without one, and a reset
+   * by phone would run `onPasswordReset` below, which takes a reset as proof
+   * of the email address.
+   */
+  disabledPaths: [
+    "/sign-in/phone-number",
+    "/phone-number/request-password-reset",
+    "/phone-number/reset-password",
+    ...(phoneCodesEnabled ? [] : ["/phone-number/send-otp", "/phone-number/verify"]),
+  ],
+
+  hooks: {
+    before: createAuthMiddleware(async (ctx) => {
+      if (!ctx.path.startsWith("/phone-number/"))
+        return;
+
+      // One spelling for one number (rule 10): the code, the limit and the
+      // account are all found by it, and `0712…` is how people write theirs.
+      const phone = normalizeKenyanPhone(ctx.body?.phoneNumber);
+      if (!phone) {
+        throw new APIError("BAD_REQUEST", {
+          code: "INVALID_PHONE_NUMBER",
+          message: "Enter a Kenyan mobile number, such as 0712 345 678.",
+        });
+      }
+
+      // Before the code is made: a refused request must not replace the code
+      // the person already has.
+      if (ctx.path === "/phone-number/send-otp")
+        await countPhoneCode(phone);
+
+      return { context: { body: { phoneNumber: phone } } };
+    }),
+  },
 
   emailAndPassword: {
     enabled: true,
@@ -258,39 +283,24 @@ export const auth = betterAuth({
   },
 
   plugins: [
+    /*
+     * The number arrives here already normalised (`hooks` above). Only a code
+     * received on it puts a number on an account: the plugin refuses one sent
+     * with a sign-up or an edit, which matters because holding a parent's
+     * number is what shows their children (`POST /portal/claim`).
+     */
     phoneNumber({
       otpLength: 6,
-      expiresIn: 60 * 5,
-      requireVerification: true,
+      expiresIn: 60 * PHONE_CODE_MINUTES,
+      allowedAttempts: 3,
+      sendOTP: ({ phoneNumber: to, code }) => sendPhoneCode(to, code),
 
-      async sendOTP({ phoneNumber: to, code }) {
-        const normalized = normalizeKenyanPhone(to) ?? to;
-
-        if (env.NODE_ENV === "test") {
-          sentOtps.set(normalized, code);
-          return;
-        }
-
-        // Dormant in production until an SMS provider is wired: fail loudly
-        // rather than silently not delivering a code. Replace this line and
-        // flip phoneOtpEnabled together when that happens.
-        if (env.NODE_ENV === "production") {
-          throw new Error(
-            "Phone OTP is not available: no SMS provider is configured. "
-            + "Wire one up in src/lib/auth.ts (sendOTP), add its credentials "
-            + "to src/env.ts, and set phoneOtpEnabled.",
-          );
-        }
-
-        console.warn(`[dev] OTP for ${normalized}: ${code}`);
-      },
-
-      // A phone-first signup still needs to satisfy the non-null email column
-      // Better Auth expects; these placeholders are replaced if the guest
-      // later adds a real address.
+      // `user.email` is required, so somebody who signs up by phone gets a
+      // stand-in. Not made from the number: anyone could sign up with that
+      // address first and keep the number's owner out.
       signUpOnVerification: {
-        getTempEmail: to => `${normalizeKenyanPhone(to) ?? to}@${PLACEHOLDER_EMAIL_DOMAIN}`,
-        getTempName: to => normalizeKenyanPhone(to) ?? to,
+        getTempEmail: () => `${randomUUID()}@${PLACEHOLDER_EMAIL_DOMAIN}`,
+        getTempName: to => to,
       },
     }),
   ],

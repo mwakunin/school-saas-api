@@ -91,7 +91,10 @@ describe("resetting a forgotten password", () => {
   it("sends nothing to the stand-in address of someone who signed up by phone", async () => {
     const parent = await signIn(nextPhone());
 
-    const res = await requestReset(`${parent.phoneNumber}@${PLACEHOLDER_EMAIL_DOMAIN}`);
+    const [{ email }] = await db.select({ email: user.email }).from(user).where(eq(user.id, parent.id));
+    expect(email).toMatch(new RegExp(`@${PLACEHOLDER_EMAIL_DOMAIN}$`));
+
+    const res = await requestReset(email);
 
     expect(res.status).toBe(200);
     expect(sentEmails).toEqual([]);

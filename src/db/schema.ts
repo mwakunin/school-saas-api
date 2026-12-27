@@ -1562,7 +1562,9 @@ export const auditLog = pgTable("audit_log", {
     | "assessment.unpublished"
     | "certificate.issued"
     | "fees.changed"
+    | "guardian.changed"
     | "guardian.linked"
+    | "guardian.unlinked"
     | "invitation.revoked"
     | "invitation.sent"
     | "invoice.adjusted"
@@ -1601,7 +1603,9 @@ export const auditLog = pgTable("audit_log", {
     "assessment.unpublished",
     "certificate.issued",
     "fees.changed",
+    "guardian.changed",
     "guardian.linked",
+    "guardian.unlinked",
     "invitation.revoked",
     "invitation.sent",
     "invoice.adjusted",

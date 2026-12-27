@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import db from "@/db";
 import { user } from "@/db/schema";
-import { activeAuthMethods, auth, googleEnabled, phoneOtpEnabled } from "@/lib/auth";
+import { activeAuthMethods, auth, googleEnabled } from "@/lib/auth";
 import { forbiddenSchema, unauthorizedSchema } from "@/lib/constants";
 import { createRouter, createTestApp } from "@/lib/create-app";
 import { emailEnabled } from "@/lib/email";
@@ -161,16 +161,8 @@ describe("sign-in methods available while SMS is deferred", () => {
     expect(row.role).toBe("user");
   });
 
-  it("keeps phone OTP working, so it can be switched on without code changes", async () => {
-    const person = await signIn(nextPhone());
-    const res = await app.request("/whoami", { headers: person.headers });
-    expect(res.status).toBe(200);
-  });
-
-  it("reports email+password as an active method and phone OTP as dormant", () => {
-    expect(activeAuthMethods).toContain("email_password");
-    expect(phoneOtpEnabled).toBe(false);
-    expect(activeAuthMethods).not.toContain("phone_otp");
+  it("reports email+password and codes by text as active methods", () => {
+    expect(activeAuthMethods).toEqual(["email_password", "phone_code"]);
   });
 
   it("does not advertise Google when credentials are absent", async () => {

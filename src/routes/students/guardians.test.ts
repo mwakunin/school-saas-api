@@ -1,10 +1,11 @@
+import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
 import db from "@/db";
-import { guardians as guardiansTable } from "@/db/schema";
+import { auditLog, guardians as guardiansTable } from "@/db/schema";
 import {
   makeSchool,
   makeStream,
@@ -134,6 +135,90 @@ describe("guardians", () => {
 
       expect((await post("/guardians", PARENT, jsonHeaders("alpha", alphaClerk))).status).toBe(201);
       expect((await post("/guardians", PARENT, jsonHeaders("beta", betaClerk))).status).toBe(201);
+    });
+  });
+
+  describe("correcting a guardian's details", () => {
+    async function patch(subdomain: string, person: TestUser, id: string, body: unknown) {
+      return app.request(`/guardians/${id}`, {
+        method: "PATCH",
+        headers: jsonHeaders(subdomain, person),
+        body: JSON.stringify(body),
+      });
+    }
+
+    async function recorded(clerk: TestUser, body: object = PARENT) {
+      return (await post("/guardians", body, jsonHeaders("alpha", clerk))).json();
+    }
+
+    it("changes what is given, leaves the rest, and records who did it", async () => {
+      const { school, clerk } = await setup("alpha");
+      const guardian = await recorded(clerk, { ...PARENT, email: "grace@example.test", occupation: "Nurse" });
+
+      const res = await patch("alpha", clerk, guardian.id, { phone: "0798 765 432", occupation: null });
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        name: "Grace Njoroge",
+        phone: "+254798765432",
+        email: "grace@example.test",
+        occupation: null,
+      });
+      const entries = await db.select().from(auditLog).where(eq(auditLog.schoolId, school.id));
+      expect(entries).toHaveLength(1);
+      expect(entries[0]).toMatchObject({
+        action: "guardian.changed",
+        actorId: clerk.id,
+        entityId: guardian.id,
+        detail: {
+          changes: {
+            phone: { from: "+254712345678", to: "+254798765432" },
+            occupation: { from: "Nurse", to: null },
+          },
+        },
+      });
+    });
+
+    it("records nothing when nothing changed", async () => {
+      const { clerk } = await setup("alpha");
+      const guardian = await recorded(clerk);
+
+      expect((await patch("alpha", clerk, guardian.id, { phone: PARENT.phone })).status).toBe(200);
+
+      expect(await db.select().from(auditLog)).toEqual([]);
+    });
+
+    it("409s a number another guardian already has, and hands that guardian back", async () => {
+      const { clerk } = await setup("alpha");
+      const guardian = await recorded(clerk);
+      const other = await recorded(clerk, { name: "Peter Otieno", phone: "0798765432" });
+
+      const res = await patch("alpha", clerk, guardian.id, { phone: "0798765432" });
+
+      expect(res.status).toBe(409);
+      expect((await res.json()).existing.id).toBe(other.id);
+      const [row] = await db.select().from(guardiansTable).where(eq(guardiansTable.id, guardian.id));
+      expect(row.phone).toBe("+254712345678");
+    });
+
+    it.each([
+      ["nothing to change", {}],
+      ["a number abroad", { phone: "+1 555 0100" }],
+      ["no main number", { phone: null }],
+    ])("422s %s", async (_what, body) => {
+      const { clerk } = await setup("alpha");
+      const guardian = await recorded(clerk);
+      expect((await patch("alpha", clerk, guardian.id, body)).status).toBe(422);
+    });
+
+    it("is the office's to do, at its own school", async () => {
+      const { school, clerk } = await setup("alpha");
+      const { clerk: elsewhere } = await setup("beta");
+      const guardian = await recorded(clerk);
+      const teacher = await signInAt(school.id, "teacher");
+
+      expect((await patch("alpha", teacher, guardian.id, { name: "X" })).status).toBe(403);
+      expect((await patch("beta", elsewhere, guardian.id, { name: "X" })).status).toBe(404);
     });
   });
 

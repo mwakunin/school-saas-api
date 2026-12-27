@@ -171,7 +171,7 @@ describe("rate limiting", () => {
   // defineCommand, so stubbing `eval` would intercept nothing and the test
   // would pass for the wrong reason. Disconnecting the shared client instead
   // leaks into every other test, since ioredis reconnects on its own.
-  it("fails OPEN when Redis is unreachable", async () => {
+  it("keeps counting, in this process, when Redis is unreachable", async () => {
     const dead = new Redis("redis://127.0.0.1:1", {
       lazyConnect: true,
       enableOfflineQueue: false,
@@ -201,10 +201,14 @@ describe("rate limiting", () => {
     );
 
     try {
-      // A cache outage must not become a total outage. The expensive
-      // endpoints have their own structural guards regardless.
-      for (let i = 0; i < 10; i += 1)
+      // A cache outage must not become a total outage...
+      for (let i = 0; i < 3; i += 1)
         expect((await withDeadRedis.request("/dead")).status).toBe(200);
+
+      // ...nor a chance to try as many passwords as you like.
+      const refused = await withDeadRedis.request("/dead");
+      expect(refused.status).toBe(429);
+      expect(Number(refused.headers.get("retry-after"))).toBeGreaterThan(0);
     }
     finally {
       dead.disconnect();
@@ -212,8 +216,8 @@ describe("rate limiting", () => {
   });
 
   it("still limits through the healthy client while another is down", async () => {
-    // Proves the fail-open path above is specific to the broken store, not a
-    // limiter that quietly stopped working everywhere.
+    // Proves the path above is specific to the broken store, not a limiter
+    // that quietly stopped working everywhere.
     for (let i = 0; i < 3; i += 1)
       expect((await app.request("/limited")).status).toBe(200);
     expect((await app.request("/limited")).status).toBe(429);

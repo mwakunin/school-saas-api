@@ -43,7 +43,7 @@ export default function createApp() {
     .use(serveEmojiFavicon("🎓"))
     .use(pinoLogger());
 
-  // Better Auth owns everything under /api/auth — sign-in, OTP, sign-out.
+  // Better Auth owns everything under /api/auth — sign-in, codes, sign-out.
   // Mounted before withSession so the handler manages its own cookies.
   //
   // Rate limited by IP: the caller is by definition not yet authenticated.
@@ -57,6 +57,7 @@ export default function createApp() {
     answerNoSoonerThan(RESET_REQUEST_ANSWER_MS),
     c => auth.handler(c.req.raw),
   );
+  app.post("/api/auth/phone-number/*", rateLimits.phoneCode(), c => auth.handler(c.req.raw));
   app.post("/api/auth/*", rateLimits.auth(), c => auth.handler(c.req.raw));
 
   // Resolves the session onto every request; routes opt into requiring it.

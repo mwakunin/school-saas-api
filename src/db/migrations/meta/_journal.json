@@ -162,6 +162,13 @@
       "when": 1798296246482,
       "tag": "0022_staff_invitations",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1798297914828,
+      "tag": "0023_guardian_changes",
+      "breakpoints": true
     }
   ]
 }
