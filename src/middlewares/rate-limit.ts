@@ -4,7 +4,7 @@ import type { RateLimiterRes } from "rate-limiter-flexible";
 
 import { getConnInfo } from "@hono/node-server/conninfo";
 import { createMiddleware } from "hono/factory";
-import { RateLimiterRedis } from "rate-limiter-flexible";
+import { RateLimiterMemory, RateLimiterRedis } from "rate-limiter-flexible";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 
 import type { AppBindings } from "@/lib/types";
@@ -31,9 +31,9 @@ export interface RateLimitOptions {
   keyPrefix: string;
   /**
    * Defaults to the shared client. Overridable so a caller can point at a
-   * different Redis — and so the fail-open path can be exercised against a
-   * genuinely unreachable one, without disconnecting the shared connection
-   * out from under every other request.
+   * different Redis — and so an outage can be exercised against a genuinely
+   * unreachable one, without disconnecting the shared connection out from
+   * under every other request.
    */
   client?: Redis;
 }
@@ -76,12 +76,16 @@ function anonymousKey(c: Context<AppBindings>): string {
 }
 
 export function rateLimit(options: RateLimitOptions) {
-  const limiter = new RateLimiterRedis({
-    storeClient: options.client ?? redis,
+  const limits = {
     keyPrefix: `rl:${options.keyPrefix}`,
     points: options.points,
     duration: options.duration,
-  });
+  };
+  const limiter = new RateLimiterRedis({ storeClient: options.client ?? redis, ...limits });
+
+  // For while Redis is down. Each instance counts alone, so the limit is
+  // looser then, but nobody gets unlimited guesses at a password.
+  const standIn = new RateLimiterMemory(limits);
 
   return createMiddleware<AppBindings>(async (c, next) => {
     // Signed-in callers are limited per account, so one person on a shared or
@@ -94,29 +98,32 @@ export function rateLimit(options: RateLimitOptions) {
     const key = c.var.user?.id ?? anonymousKey(c);
 
     try {
-      await limiter.consume(key);
+      await limiter.consume(key).catch((err) => {
+        if (isRateLimiterRes(err))
+          throw err;
+
+        // A cache outage should not become a total outage. Logged so the
+        // degradation is visible rather than silent.
+        c.var.logger.error(
+          { err, keyPrefix: options.keyPrefix },
+          "Rate limiter store unavailable; counting in this process",
+        );
+        return standIn.consume(key);
+      });
     }
     catch (err) {
-      if (isRateLimiterRes(err)) {
-        const retryAfter = Math.max(1, Math.ceil(err.msBeforeNext / 1000));
-        c.header("Retry-After", String(retryAfter));
+      if (!isRateLimiterRes(err))
+        throw err;
 
-        return c.json(
-          {
-            message: "Too many requests. Please slow down and try again shortly.",
-            retryAfterSeconds: retryAfter,
-          },
-          HttpStatusCodes.TOO_MANY_REQUESTS,
-        );
-      }
+      const retryAfter = Math.max(1, Math.ceil(err.msBeforeNext / 1000));
+      c.header("Retry-After", String(retryAfter));
 
-      // Redis is unreachable. Fail OPEN: a cache outage should not become a
-      // total outage, and the expensive endpoints have their own structural
-      // guards — one pending payment per booking, the booking overlap
-      // constraint. Logged so the degradation is visible rather than silent.
-      c.var.logger.error(
-        { err, keyPrefix: options.keyPrefix },
-        "Rate limiter store unavailable; allowing the request",
+      return c.json(
+        {
+          message: "Too many requests. Please slow down and try again shortly.",
+          retryAfterSeconds: retryAfter,
+        },
+        HttpStatusCodes.TOO_MANY_REQUESTS,
       );
     }
 

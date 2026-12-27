@@ -344,3 +344,7 @@ export const guardianDetailSchema = toZodV4SchemaTyped(
 export const linkGuardianAccountSchema = toZodV4SchemaTyped(
   z.object({ email: z.email() }),
 );
+
+export const unlinkGuardianAccountSchema = toZodV4SchemaTyped(
+  z.object({ userId: z.string().min(1) }),
+);
