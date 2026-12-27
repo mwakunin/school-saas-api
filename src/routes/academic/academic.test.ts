@@ -5,7 +5,7 @@ import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
 import db from "@/db";
-import { academicYears, terms } from "@/db/schema";
+import { academicYears, schools, terms } from "@/db/schema";
 import { termForDay, termsForYear } from "@/lib/academic-spine";
 import { isUniqueViolation, pgConstraintName } from "@/lib/db-errors";
 import {
@@ -29,6 +29,27 @@ function jsonHeaders(subdomain: string, user: TestUser) {
 describe("academic spine", () => {
   beforeEach(async () => {
     await resetDb();
+  });
+
+  describe("the school itself", () => {
+    // The address Safaricom posts payments to is the only thing that vouches
+    // for them: a parent who can read it can pay their own fees with a curl.
+    it.each(["guardian", "teacher", "bursar", "admin"] as const)("keeps the M-Pesa secrets from a %s", async (role) => {
+      const alpha = await makeSchool({ subdomain: "alpha" });
+      await db.update(schools)
+        .set({ mpesaShortcode: "600638", mpesaCallbackToken: "callback-token-of-alpha", mpesaCredentials: "sealed-credentials-of-alpha" })
+        .where(eq(schools.id, alpha.id));
+
+      const res = await app.request("/school", {
+        headers: tenantHeaders("alpha", await signInAt(alpha.id, role)),
+      });
+
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(JSON.parse(text)).toMatchObject({ subdomain: "alpha", mpesaShortcode: "600638" });
+      expect(text).not.toContain("callback-token-of-alpha");
+      expect(text).not.toContain("sealed-credentials-of-alpha");
+    });
   });
 
   describe("grade levels", () => {
