@@ -29,6 +29,7 @@ import {
   normalisedAdmissionNumber,
   normaliseReference,
 } from "@/lib/mpesa-matching";
+import { registrationSubject } from "@/lib/mpesa-registration";
 import { enqueue } from "@/lib/outbox";
 
 import type {
@@ -217,10 +218,13 @@ export const allocate: TenantRouteHandler<AllocateRoute> = async (c) => {
   const body = c.req.valid("json");
   const db = c.var.db;
 
+  // Locked before its payment is written, as the matcher does. In the other
+  // order the two can each hold what the other is waiting for.
   const [transaction] = await db
     .select()
     .from(mpesaTransactions)
-    .where(eq(mpesaTransactions.id, id));
+    .where(eq(mpesaTransactions.id, id))
+    .for("update");
 
   if (!transaction) {
     return c.json(
@@ -249,9 +253,9 @@ export const allocate: TenantRouteHandler<AllocateRoute> = async (c) => {
     });
   }
   catch (err) {
-    // Another bursar allocated it between the read above and this write. The
-    // partial unique index is what catches it; without it the double-click
-    // would credit one receipt to two families.
+    // The lock above is what stops two people allocating it at once. The
+    // partial unique index stands behind it, so that one receipt is never
+    // credited to two families whatever the code does.
     if (isUniqueViolation(err)) {
       return c.json(
         { message: "This payment was allocated by someone else a moment ago" },
@@ -550,6 +554,7 @@ export const runMatcher: TenantRouteHandler<RunMatcherRoute> = async (c) => {
 // ---------------------------------------------------------------------------
 
 const settingsColumns = {
+  id: schools.id,
   mpesaShortcode: schools.mpesaShortcode,
   mpesaCredentials: schools.mpesaCredentials,
   mpesaCallbackToken: schools.mpesaCallbackToken,
@@ -557,18 +562,29 @@ const settingsColumns = {
 };
 
 /**
- * Where the last request to register the callback URLs got to.
+ * Where the last request to register this paybill's callback URLs got to.
  *
  * Read from the queue rather than kept beside the settings, so the two cannot
- * disagree about whether Safaricom is still being asked.
+ * disagree about whether Safaricom is still being asked. Only this paybill's
+ * requests: what Safaricom said about an earlier one is no news about this.
  */
-async function registrationOf(db: AppDb, registeredAt: Date | null) {
-  const [last] = await db
-    .select({ status: outbox.status, lastError: outbox.lastError })
-    .from(outbox)
-    .where(eq(outbox.operation, "mpesa.register_urls"))
-    .orderBy(desc(outbox.createdAt))
-    .limit(1);
+async function registrationOf(db: AppDb, school: {
+  id: string;
+  mpesaShortcode: string | null;
+  mpesaUrlsRegisteredAt: Date | null;
+}) {
+  const registeredAt = school.mpesaUrlsRegisteredAt;
+  const [last] = school.mpesaShortcode
+    ? await db
+        .select({ status: outbox.status, lastError: outbox.lastError })
+        .from(outbox)
+        .where(and(
+          eq(outbox.operation, "mpesa.register_urls"),
+          eq(outbox.subjectId, registrationSubject(school.id, school.mpesaShortcode)),
+        ))
+        .orderBy(desc(outbox.createdAt))
+        .limit(1)
+    : [];
 
   const asking = last?.status === "pending" || last?.status === "failed";
   return {
@@ -582,13 +598,14 @@ async function registrationOf(db: AppDb, registeredAt: Date | null) {
 }
 
 async function settingsFor(db: AppDb, school: {
+  id: string;
   mpesaShortcode: string | null;
   mpesaCredentials: string | null;
   mpesaCallbackToken: string | null;
   mpesaUrlsRegisteredAt: Date | null;
 }) {
   return {
-    ...await registrationOf(db, school.mpesaUrlsRegisteredAt),
+    ...await registrationOf(db, school),
     shortcode: school.mpesaShortcode,
     // Whether, never what. The credentials cannot be read back through the API
     // at all — a support session with a screen share must not be able to leak
@@ -711,7 +728,7 @@ export const configureMpesa: TenantRouteHandler<ConfigureMpesaRoute> = async (c)
     await enqueue(db, [{
       schoolId: c.var.school.id,
       operation: "mpesa.register_urls",
-      subjectId: c.var.school.id,
+      subjectId: registrationSubject(c.var.school.id, body.shortcode),
     }]);
   }
 

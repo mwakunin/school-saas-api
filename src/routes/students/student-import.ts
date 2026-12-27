@@ -140,8 +140,6 @@ export async function planImport(db: AppDb, schoolId: string, csv: string): Prom
         taken.set(value, `also on row ${row}`);
     }
 
-    report.problems.push(...[...found].map(([column, message]) => ({ row, column, message })));
-
     if (student?.dateOfBirth) {
       const key = nameAndBirthday(student.givenName, student.familyName, student.dateOfBirth);
       const twins = known.children.get(key) ?? [];
@@ -153,7 +151,8 @@ export async function planImport(db: AppDb, schoolId: string, csv: string): Prom
     if (sheet.hasGuardians && family.length === 0 && ![...found.keys()].some(column => column?.includes("guardian")))
       warn("guardian_name", "No guardian is given, so nobody will get texts about this child");
 
-    const guardianIds = family.map(({ prefix, link }) => {
+    const guardianIds: string[] = [];
+    for (const { prefix, link } of family) {
       const { name, phone, email } = link.guardian!;
       const sharing = known.guardians.get(phone) ?? [];
       let person = sharing.find(g => sameText(g.name) === sameText(name));
@@ -173,8 +172,14 @@ export async function planImport(db: AppDb, schoolId: string, csv: string): Prom
         person.email ??= email;
       else
         guardiansHere.add(person.id);
-      return person.id;
-    });
+
+      // Asked of the record, not the cells: it may hold both of the numbers.
+      if (guardianIds.includes(person.id))
+        found.set(`${prefix}name`, "Is the same person as the first guardian");
+      guardianIds.push(person.id);
+    }
+
+    report.problems.push(...[...found].map(([column, message]) => ({ row, column, message })));
 
     if (found.size > 0 || !student || !stream)
       continue;
@@ -401,12 +406,8 @@ function readRow({ row, cells, found }: SheetRow, school: School): ReadRow {
       guardian: { name: cell(`${prefix}name`), phone: cell(`${prefix}phone`), email: cell(`${prefix}email`) },
       relationship: cell(`${prefix}relationship`),
     }, prefix);
-    if (!link)
-      continue;
-    const { name, phone } = link.guardian!;
-    if (result.family.some(({ link: { guardian: g } }) => g!.phone === phone && sameText(g!.name) === sameText(name)))
-      problem(`${prefix}name`, "Is the same person as the first guardian");
-    result.family.push({ prefix, link });
+    if (link)
+      result.family.push({ prefix, link });
   }
 
   return result;
@@ -466,8 +467,9 @@ function readDay(text: string): { date?: string; message?: string } {
 
 /** The children and guardians on file who might be ones in this sheet. */
 async function alreadyHere(db: AppDb, rows: ReadRow[]) {
+  // Postgres refuses a NUL even in a question. The row is refused already.
   const values = (pick: (row: ReadRow) => (string | undefined)[]) =>
-    [...new Set(rows.flatMap(pick).filter(value => value !== undefined && value !== ""))] as string[];
+    [...new Set(rows.flatMap(pick).filter(value => value && !value.includes("\0")))] as string[];
 
   const register = await db
     .select({

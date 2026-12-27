@@ -1,5 +1,5 @@
 import { getConnInfo } from "@hono/node-server/conninfo";
-import { eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 
 import type { AppRouteHandler } from "@/lib/types";
@@ -26,8 +26,9 @@ import type { C2bConfirmationRoute, C2bValidationRoute } from "./webhooks.routes
  * middlewares/tenant.ts, and `db-access.test.ts` lists this file for it.
  *
  * The reach is narrow by construction: one lookup by an unguessable token, and
- * the confirmation with its matching job, whose `school_id` comes from the row
- * that lookup returned. No value from the request body reaches a WHERE clause.
+ * everything after it is held to the `school_id` that lookup returned. The one
+ * value from the request body that reaches a WHERE clause is the shortcode, in
+ * `hasBeenPaidOn`, and it can only pick among that school's own payments.
  */
 
 /** Daraja treats anything but this as a failure, and retries. */
@@ -111,6 +112,27 @@ async function schoolForToken(token: string) {
   return secretEquals(school.mpesaCallbackToken, token) ? school : null;
 }
 
+/**
+ * Whether this school has taken a payment on this number before.
+ *
+ * Rows that were set aside do not count, or the first stray payment would
+ * vouch for the second. A bursar who puts one back in the queue has looked at
+ * it, and from then on the number counts.
+ */
+async function hasBeenPaidOn(schoolId: string, shortcode: string) {
+  const [earlier] = await db
+    .select({ id: mpesaTransactions.id })
+    .from(mpesaTransactions)
+    .where(and(
+      eq(mpesaTransactions.schoolId, schoolId),
+      eq(mpesaTransactions.shortcode, shortcode),
+      ne(mpesaTransactions.status, "rejected"),
+    ))
+    .limit(1);
+
+  return Boolean(earlier);
+}
+
 export const c2bConfirmation: AppRouteHandler<C2bConfirmationRoute> = async (c) => {
   const { token } = c.req.valid("param");
   const payload = c.req.valid("json");
@@ -167,13 +189,16 @@ export const c2bConfirmation: AppRouteHandler<C2bConfirmationRoute> = async (c) 
    * mismatch means either a misrouted registration or someone posting to a
    * token they should not have, and both are worth seeing.
    *
+   * A number the school was paid on before is not a mismatch. Safaricom keeps
+   * sending an earlier paybill's payments to this token, and parents keep
+   * paying it long after the school has moved on.
+   *
    * Stored `rejected` rather than dropped: if it turns out to be genuine, the
    * evidence is on the record. A rejected row is never matched or allocated.
    */
-  const claimsRightShortcode = school.mpesaShortcode !== null
-    && school.mpesaShortcode === parsed.shortcode;
-
-  const suspicious = school.mpesaShortcode !== null && !claimsRightShortcode;
+  const suspicious = school.mpesaShortcode !== null
+    && school.mpesaShortcode !== parsed.shortcode
+    && !await hasBeenPaidOn(school.id, parsed.shortcode);
 
   if (suspicious) {
     logger.error(

@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 
 import type { TenantRouteHandler } from "@/lib/types";
@@ -13,6 +14,11 @@ export const importStudents: TenantRouteHandler<ImportStudentsRoute> = async (c)
   const { csv, dryRun } = c.req.valid("json");
   const db = c.var.db;
   const schoolId = c.var.school.id;
+
+  // One load at a time in a school. Two sheets that share a parent would each
+  // find nobody on file, and add them twice.
+  if (!dryRun)
+    await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`students.import:${schoolId}`}, 0))`);
 
   const plan = await planImport(db, schoolId, csv);
   const { report } = plan;
@@ -37,8 +43,7 @@ export const importStudents: TenantRouteHandler<ImportStudentsRoute> = async (c)
     await db.transaction(tx => writeImport(tx, plan));
   }
   catch (err) {
-    // Admitted since the check above: at the counter, or by a second press of
-    // the same button.
+    // Admitted at the counter since the check above.
     if (isUniqueViolation(err)) {
       return c.json(
         { message: "One of these children was admitted a moment ago. Preview the file again" },

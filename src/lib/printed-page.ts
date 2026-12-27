@@ -15,7 +15,10 @@ export interface PrintedPage {
   title: string;
   /** Opposite the title: the term, or the day. */
   subtitle: string;
-  /** Who and what it is about. One with no value is left out. */
+  /**
+   * Who and what it is about, starting with the child's name and admission
+   * number. One with no value is left out.
+   */
   fields: [label: string, value: string | null | undefined][];
   body: Content[];
   /** Null on a payment recorded before receipts carried one. */
@@ -34,6 +37,7 @@ const RED = "#b00020";
 export function printedPage(page: PrintedPage): TDocumentDefinitions {
   const { school, verificationCode, withdrawn } = page;
   const fields = page.fields.filter(([, value]) => value);
+  const [[, name], [, admissionNumber]] = fields;
 
   return {
     info: { title: `${page.title}, ${page.subtitle}` },
@@ -59,6 +63,15 @@ export function printedPage(page: PrintedPage): TDocumentDefinitions {
       },
       ...page.body,
     ],
+    // A page that comes loose from the first still says whose it is.
+    header: current => current === 1
+      ? null
+      : {
+          text: [school.name, `${page.title}, ${page.subtitle}`, name, admissionNumber].join(" · "),
+          margin: [MARGIN, 14, MARGIN, 0],
+          color: GREY,
+          fontSize: 8,
+        },
     footer: (current, count) => ({
       margin: [MARGIN, 10, MARGIN, 0],
       columns: [

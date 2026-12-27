@@ -158,10 +158,11 @@ describe("the outbox worker", () => {
     expect(seen).toEqual([{ schoolId: school.id, subjectId, finalAttempt: true }]);
   });
 
-  it("does everything else before the texts", async () => {
+  it("does payments first and texts last", async () => {
     const school = await makeSchool();
     await queued(school.id);
     await runAsSchool(school.id, tx => enqueue(tx, [
+      { schoolId: school.id, operation: "invitation.send", subjectId: randomUUID() },
       { schoolId: school.id, operation: "mpesa.match", subjectId: randomUUID() },
     ]));
     const order: string[] = [];
@@ -170,11 +171,27 @@ describe("the outbox worker", () => {
       return "done";
     };
 
-    await drainOutbox({ handlers: { "sms.send": note("text"), "mpesa.match": note("payment") } });
+    await drainOutbox({ handlers: {
+      "sms.send": note("text"),
+      "invitation.send": note("invitation"),
+      "mpesa.match": note("payment"),
+    } });
 
     // Four hundred reminders take minutes. A parent's payment does not wait
-    // behind them, though it was queued after.
-    expect(order).toEqual(["payment", "text"]);
+    // behind them, nor behind a slow email, though it was queued last.
+    expect(order).toEqual(["payment", "invitation", "text"]);
+  });
+
+  it("leaves work it does not know for a worker that does", async () => {
+    const school = await makeSchool();
+    const subjectId = await queued(school.id);
+    const older = { handlers: { "sms.send": undefined } };
+
+    // As when an older version is still running while a new one starts.
+    expect(await drainOutbox(older)).toEqual(NOTHING);
+    expect(await job(subjectId)).toMatchObject({ status: "pending", attempts: 0 });
+
+    expect(await drainOutbox(handling(succeed))).toEqual({ ...NOTHING, done: 1 });
   });
 
   it("fails a job whose worker died during its final attempt, rather than retrying it forever", async () => {
@@ -299,6 +316,20 @@ describe("the outbox worker", () => {
 
     expect(calls).toBe(1);
     expect(one.done + two.done).toBe(1);
+  });
+
+  it("dates a job from when it was queued, not from when its transaction began", async () => {
+    const school = await makeSchool();
+    const [earlier, later] = [randomUUID(), randomUUID()];
+
+    // This transaction starts first, and waits its turn while another queues.
+    await runAsSchool(school.id, async (tx) => {
+      await queued(school.id, earlier);
+      await enqueue(tx, [{ schoolId: school.id, operation: "sms.send", subjectId: later }]);
+    });
+
+    const { rows } = await pool.query("SELECT subject_id FROM outbox ORDER BY created_at");
+    expect(rows.map(row => row.subject_id)).toEqual([earlier, later]);
   });
 
   it("lets a request enqueue but not mark a job done", async () => {
