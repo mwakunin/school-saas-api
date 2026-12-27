@@ -342,7 +342,8 @@ export const guardianDetailSchema = toZodV4SchemaTyped(
  * because it grants sight of a child's records.
  */
 export const linkGuardianAccountSchema = toZodV4SchemaTyped(
-  z.object({ email: z.email() }),
+  // Accounts hold it in lower case, however the parent typed it.
+  z.object({ email: z.email().toLowerCase() }),
 );
 
 export const unlinkGuardianAccountSchema = toZodV4SchemaTyped(

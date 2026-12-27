@@ -1581,6 +1581,7 @@ export const auditLog = pgTable("audit_log", {
     | "report_card.finalised"
     | "report_card.released"
     | "sms.queued"
+    | "students.imported"
   >().notNull(),
 
   /** What it happened to. Not a foreign key: the log outlives what it names. */
@@ -1622,6 +1623,7 @@ export const auditLog = pgTable("audit_log", {
     "report_card.finalised",
     "report_card.released",
     "sms.queued",
+    "students.imported",
   ]),
 ]);
 
