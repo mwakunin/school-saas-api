@@ -5,7 +5,7 @@ import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
 import db from "@/db";
-import { learningAreas, payments } from "@/db/schema";
+import { learningAreas, payments, reportCards, schools } from "@/db/schema";
 import {
   makeSchool,
   makeStream,
@@ -252,6 +252,32 @@ describe("document verification", () => {
        */
       const verified = await (await app.request(`/verify/${card.verificationCode}`)).json();
       expect(verified.className).toBe("Grade 4 Blue");
+    });
+
+    it("names the school as the paper does, and says what it is called now", async () => {
+      const ctx = await seed("alpha");
+      const { card } = await finalisedCard(ctx);
+      const verified = async () => (await (await app.request(`/verify/${card.verificationCode}`)).json()).school;
+      const issuedBy = { name: ctx.school.name, county: ctx.school.county };
+      expect(await verified()).toEqual({ ...issuedBy, renamedTo: null });
+
+      await db.update(schools).set({ name: "Lakeview Academy", county: "Kisumu" }).where(eq(schools.id, ctx.school.id));
+      expect(await verified()).toEqual({ ...issuedBy, renamedTo: "Lakeview Academy" });
+
+      // Frozen before snapshots kept the heading, so its PDF prints today's name too.
+      const [{ snapshot }] = await db.select({ snapshot: reportCards.snapshot }).from(reportCards).where(eq(reportCards.id, card.id));
+      const { school: _, ...older } = snapshot as Record<string, unknown>;
+      const code = "abcdefghijklmnopqrstuvwxyzB";
+      await db.insert(reportCards).values({
+        schoolId: ctx.school.id,
+        enrollmentId: card.enrollmentId,
+        termId: ctx.school.terms[1].id,
+        snapshot: older,
+        finalisedAt: new Date(),
+        verificationCode: code,
+      });
+      expect((await (await app.request(`/verify/${code}`)).json()).school)
+        .toEqual({ name: "Lakeview Academy", county: "Kisumu", renamedTo: null });
     });
 
     it("carries a QR and an address a person could type", async () => {

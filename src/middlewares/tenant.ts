@@ -8,6 +8,7 @@ import db from "@/db";
 import { memberships, schools } from "@/db/schema";
 import { runAsSchool } from "@/db/tenant-transaction";
 import env from "@/env";
+import { drawPdf } from "@/lib/pdf";
 import { subdomainFrom } from "@/lib/subdomain";
 
 /**
@@ -59,8 +60,9 @@ async function resolveSchool(subdomain: string) {
  * each request atomic: a handler that throws halfway through leaves nothing
  * behind.
  *
- * Work queued with `enqueue` (lib/outbox.ts) is started once that transaction
- * has committed and given its connection back.
+ * Work queued with `enqueue` (lib/outbox.ts) is started, and a document given
+ * to `sendPdf` (lib/pdf.ts) is drawn, once that transaction has committed and
+ * given its connection back.
  */
 export const withTenant = createMiddleware<TenantBindings>(async (c, next) => {
   const subdomain = subdomainFrom(c.req.header("host"), env.ROOT_DOMAIN);
@@ -131,6 +133,9 @@ export const withTenant = createMiddleware<TenantBindings>(async (c, next) => {
     if (!(err instanceof RollbackOnErrorStatus))
       throw err;
   });
+
+  if (c.var.toPrint)
+    c.res = await drawPdf(c, c.var.toPrint);
 });
 
 /** Internal signal: unwind the transaction but keep the handler's response. */

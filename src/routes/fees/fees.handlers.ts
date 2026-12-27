@@ -937,7 +937,7 @@ export const listPayments: TenantRouteHandler<ListPaymentsRoute> = async (c) => 
 
 export const getReceipt: TenantRouteHandler<GetReceiptRoute> = async (c) => {
   const [payment] = await c.var.db
-    .select()
+    .select({ id: payments.id })
     .from(payments)
     .where(eq(payments.id, c.req.valid("param").id));
 

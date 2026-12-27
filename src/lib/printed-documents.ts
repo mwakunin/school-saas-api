@@ -4,7 +4,6 @@ import { and, asc, eq, isNull } from "drizzle-orm";
 
 import type { AppDb } from "@/db";
 import type {
-  payments,
   reportCards,
   transitionCertificates,
 } from "@/db/schema";
@@ -13,6 +12,7 @@ import {
   academicYears,
   allocations,
   invoices,
+  payments,
   schools,
   students,
   terms,
@@ -139,7 +139,12 @@ export async function certificateDocument(db: AppDb, certificate: typeof transit
   };
 }
 
-export async function receiptDocument(db: AppDb, payment: typeof payments.$inferSelect): Promise<PrintedDocument> {
+/**
+ * Holds the payment while it reads the rest. A reversal between the two would
+ * print a receipt that still stands beside a balance that no longer counts it.
+ */
+export async function receiptDocument(db: AppDb, { id }: { id: string }): Promise<PrintedDocument> {
+  const [payment] = await db.select().from(payments).where(eq(payments.id, id)).for("share");
   const [student] = await db
     .select({ givenName: students.givenName, familyName: students.familyName, admissionNumber: students.admissionNumber })
     .from(students)

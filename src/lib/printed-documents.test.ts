@@ -1,16 +1,18 @@
 import type { Content } from "pdfmake/interfaces";
 
-import { eq } from "drizzle-orm";
-import { beforeEach, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import pdfmake from "pdfmake";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AppDb } from "@/db";
 import type { SeededSchool } from "@/test/helpers";
 
 import app from "@/app";
-import db from "@/db";
+import db, { appPool } from "@/db";
 import { enrollments, payments, reportCards, transitionCertificates } from "@/db/schema";
 import { runAsSchool } from "@/db/tenant-transaction";
 import {
+  backendPid,
   makeAllocation,
   makeInvoice,
   makePayment,
@@ -20,6 +22,7 @@ import {
   resetDb,
   signInAt,
   tenantHeaders,
+  waitForBlockedBackend,
 } from "@/test/helpers";
 
 import type { CertificateSnapshot, ReportCardSnapshot } from "./assessment";
@@ -45,6 +48,7 @@ function draw<T extends { schoolId: string }>(document: (db: AppDb, row: T) => P
 }
 const page = ({ definition }: PrintedDocument) => textOf(definition.content);
 const footer = ({ definition }: PrintedDocument) => (definition.footer as (page: number, of: number) => Content)(1, 2);
+const header = ({ definition }: PrintedDocument, current: number) => textOf((definition.header as (page: number, of: number) => Content)(current, 2));
 
 const heading = { name: "St Mary's Primary", county: "Nakuru", postalAddress: "P.O. Box 120-20100", phone: "+254712345678" };
 
@@ -122,6 +126,9 @@ describe("printed documents", () => {
   beforeEach(async () => {
     await resetDb();
   });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
   describe("a report card", () => {
     it("prints what was frozen, not what the school is called today", async () => {
@@ -158,6 +165,12 @@ describe("printed documents", () => {
       expect(footer(await draw(reportCardDocument, card))).toMatchObject({
         columns: [{ qr: expect.stringContaining(url) }, { stack: [{}, { text: expect.stringContaining(url) }] }, { text: "Page 1 of 2" }],
       });
+    });
+
+    it("says whose it is on every page after the first", async () => {
+      const doc = await draw(reportCardDocument, await makeCard(await setup()));
+      expect(header(doc, 1)).toEqual([]);
+      expect(header(doc, 2)).toEqual(["St Mary's Primary · Report card, Term 1, 2026 · Wanjirũ Ng'ang'a · 2026/118"]);
     });
 
     it("finalised before the heading was kept, prints the school as it is", async () => {
@@ -230,6 +243,32 @@ describe("printed documents", () => {
       expect(page(doc)).toContain("This payment was reversed on 10 Feb 2026 and no longer counts. Cheque bounced");
       expect(page(doc)).not.toContain("Paid towards");
     });
+
+    it("reversed while it is being made, still agrees with its own balance", async () => {
+      const { school, student } = await setup();
+      const { payment } = await paid(school, student);
+      const bursar = await signInAt(school.id, "bursar");
+      const drawn = vi.spyOn(pdfmake, "createPdf");
+
+      let receipt!: Promise<Response>;
+      let reversal!: Promise<unknown>;
+      await db.transaction(async (tx) => {
+        // Stops the receipt after it has read the payment and before the balance.
+        await tx.execute(sql`LOCK TABLE allocations IN ACCESS EXCLUSIVE MODE`);
+        const pid = await backendPid(tx);
+        receipt = app.request(`/payments/${payment.id}/receipt`, { headers: tenantHeaders("alpha", bursar) }) as Promise<Response>;
+        expect(await waitForBlockedBackend(pid)).toBe(true);
+
+        reversal = db.update(payments).set({ reversedAt: new Date(), reversalReason: "Cheque bounced" }).where(eq(payments.id, payment.id)).then();
+        await Promise.race([reversal, new Promise(resolve => setTimeout(resolve, 300))]);
+      });
+      expect((await receipt).status).toBe(200);
+      await reversal;
+
+      const text = textOf(drawn.mock.calls[0][0].content);
+      expect(text).toContain("Paid towards");
+      expect(text.at(-1)).toMatch(/^Balance on .*: KES 5,000$/);
+    });
   });
 
   it("opens for the staff whose work it is, at their own school", async () => {
@@ -255,5 +294,33 @@ describe("printed documents", () => {
       expect((await open(path, outsider, "beta")).status, path).toBe(404);
     }
     expect((await open(paths.receipt, teacher)).status).toBe(403);
+  });
+
+  describe("drawing the page", () => {
+    async function openReceipt() {
+      const { school, student } = await setup();
+      const payment = await makePayment(school, student, { amountCents: 100_000 });
+      const bursar = await signInAt(school.id, "bursar");
+      return app.request(`/payments/${payment.id}/receipt`, { headers: tenantHeaders("alpha", bursar) });
+    }
+
+    it("waits until the request has given its database connection back", async () => {
+      const createPdf = pdfmake.createPdf.bind(pdfmake);
+      const held: number[] = [];
+      vi.spyOn(pdfmake, "createPdf").mockImplementation((definition) => {
+        held.push(appPool.totalCount - appPool.idleCount);
+        return createPdf(definition);
+      });
+
+      expect((await openReceipt()).status).toBe(200);
+      expect(held).toEqual([0]);
+    });
+
+    it("answers with an error when it fails, not an empty document", async () => {
+      vi.spyOn(pdfmake, "createPdf").mockImplementation(() => {
+        throw new Error("no room on the page");
+      });
+      expect((await openReceipt()).status).toBe(500);
+    });
   });
 });

@@ -5,6 +5,7 @@ import type { PinoLogger } from "hono-pino";
 import type { AppDb } from "@/db";
 
 import type { Session } from "./auth";
+import type { PrintedDocument } from "./pdf";
 
 /**
  * The *platform* role, on the global Better Auth user row.
@@ -67,6 +68,8 @@ export interface TenantBindings {
      * the module-level connection instead (CLAUDE.md §3 rule 2).
      */
     db: AppDb;
+    /** Set by `sendPdf`: what to draw once the transaction has ended. */
+    toPrint?: PrintedDocument;
   };
 };
 

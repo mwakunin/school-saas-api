@@ -486,7 +486,7 @@ export const childReceipt: TenantRouteHandler<ChildReceiptRoute> = async (c) => 
 
   const [payment] = child
     ? await db
-        .select()
+        .select({ id: payments.id })
         .from(payments)
         .where(and(eq(payments.id, paymentId), eq(payments.studentId, id)))
     : [];
