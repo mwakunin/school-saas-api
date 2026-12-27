@@ -14,6 +14,7 @@ describe("reading a CSV file", () => {
     ["an apostrophe or a quote inside a word", "a\nNg'ang'a\n6\" ruler", [["a"], ["Ng'ang'a"], ["6\" ruler"]]],
     ["empty cells", "a,b,c\n1,,\n,\"\",3", [["a", "b", "c"], ["1", "", ""], ["", "", "3"]]],
     ["spaces around a cell", " a , b \n 1 ,2 ", [["a", "b"], ["1", "2"]]],
+    ["blank rows above the headings", "\r\n\t\t\r\na;b\r\n1,5;2", [["a", "b"], ["1,5", "2"]]],
     ["nothing", "", []],
   ])("reads %s", (_what, text, expected) => {
     expect(fields(text)).toEqual(expected);

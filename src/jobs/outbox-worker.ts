@@ -43,17 +43,22 @@ export type OutboxOutcome = "done" | "skipped";
 
 export type OutboxHandler = (job: OutboxJob) => Promise<OutboxOutcome>;
 
+/**
+ * Everything this worker can do, most urgent first: jobs are taken in this
+ * order. A parent's payment waits for nothing. Texts go last, because a school
+ * can queue four hundred at once.
+ */
 const HANDLERS: Record<OutboxOperation, OutboxHandler> = {
-  "sms.send": sendQueuedSms,
-  "mpesa.register_urls": registerSchoolUrls,
   "mpesa.match": matchOnArrival,
+  "mpesa.register_urls": registerSchoolUrls,
   "invitation.send": sendInvitation,
+  "sms.send": sendQueuedSms,
 };
 
 /**
- * What to put right when a job is given up on without its handler having had
- * the last word: the process stopped during the final attempt. Runs after the
- * job is marked failed, and must be safe to run twice.
+ * What to put right before a job is given up on, in case its handler never had
+ * the last word: the process stopped, or the database went away, during the
+ * final attempt. Runs until it succeeds, so it must be safe to run twice.
  */
 const ON_ABANDONED: Partial<Record<OutboxOperation, (job: { schoolId: string; subjectId: string }) => Promise<void>>> = {
   "sms.send": settleAbandonedSms,
@@ -80,6 +85,7 @@ interface JobRow {
 
 interface ClaimedRow extends JobRow {
   claim_token: string;
+  last_error: string | null;
 }
 
 type Outcome = OutboxOutcome | "retried" | "failed" | "superseded";
@@ -95,28 +101,26 @@ function reportFailed(row: JobRow) {
 }
 
 /**
- * Fails a job whose lease ran out on its last attempt: the worker stopped
- * before it could record anything. Claiming it again instead would retry a job
- * that crashes its worker for ever.
+ * Takes the next job that has no attempts left and was never recorded as
+ * failed. It is not attempted again: that would retry a job that crashes its
+ * worker for ever. All that is left is to give it up.
  */
-async function failAbandoned() {
-  const { rows } = await pool.query<JobRow>(`
+async function claimAbandoned(operations: string[]): Promise<ClaimedRow | undefined> {
+  const { rows } = await pool.query<ClaimedRow>(`
     UPDATE outbox
-    SET status = 'failed', completed_at = now(),
-        last_error = coalesce(last_error, 'The worker stopped during the final attempt')
-    WHERE status = 'pending' AND attempts >= $1 AND available_at <= now()
-    RETURNING id, school_id, operation, subject_id, attempts
-  `, [MAX_ATTEMPTS]);
-
-  for (const row of rows) {
-    reportFailed(row);
-    try {
-      await ON_ABANDONED[row.operation]?.({ schoolId: row.school_id, subjectId: row.subject_id });
-    }
-    catch (err) {
-      logger.error({ ...idsOf(row), error: errorLine(err) }, "Could not settle what an abandoned job was about");
-    }
-  }
+    SET available_at = now() + make_interval(secs => $1),
+        claim_token = gen_random_uuid()
+    WHERE id = (
+      SELECT id FROM outbox
+      WHERE status = 'pending' AND available_at <= now() AND attempts >= $2
+        AND operation = ANY($3::text[])
+      ORDER BY available_at, id
+      LIMIT 1
+      FOR UPDATE SKIP LOCKED
+    )
+    RETURNING id, school_id, operation, subject_id, attempts, claim_token, last_error
+  `, [LEASE_SECONDS, MAX_ATTEMPTS, operations]);
+  return rows[0];
 }
 
 /**
@@ -130,10 +134,11 @@ async function failAbandoned() {
  * claimed together would have the last of it waiting behind slow calls while
  * its lease ran out.
  *
- * Texts go last. A school can queue four hundred at once, and a parent's
- * payment should not wait behind them.
+ * Only what this worker knows how to do. While a new version is replacing an
+ * old one both are running, and the old one would use up the attempts of a job
+ * it has never heard of.
  */
-async function claimOne(): Promise<ClaimedRow | undefined> {
+async function claimOne(operations: string[]): Promise<ClaimedRow | undefined> {
   const { rows } = await pool.query<ClaimedRow>(`
     UPDATE outbox
     SET attempts = attempts + 1,
@@ -142,12 +147,13 @@ async function claimOne(): Promise<ClaimedRow | undefined> {
     WHERE id = (
       SELECT id FROM outbox
       WHERE status = 'pending' AND available_at <= now() AND attempts < $2
-      ORDER BY (operation = 'sms.send'), available_at, id
+        AND operation = ANY($3::text[])
+      ORDER BY array_position($3::text[], operation), available_at, id
       LIMIT 1
       FOR UPDATE SKIP LOCKED
     )
-    RETURNING id, school_id, operation, subject_id, attempts, claim_token
-  `, [LEASE_SECONDS, MAX_ATTEMPTS]);
+    RETURNING id, school_id, operation, subject_id, attempts, claim_token, last_error
+  `, [LEASE_SECONDS, MAX_ATTEMPTS, operations]);
   return rows[0];
 }
 
@@ -171,21 +177,46 @@ async function recordSuccess(row: ClaimedRow, outcome: OutboxOutcome): Promise<O
   return rowCount ? outcome : superseded(row);
 }
 
+/**
+ * Fails a job for good, once what it was about has been put right.
+ *
+ * In that order, because nothing looks at a failed job again. Settling first
+ * leaves a job that could not be settled where the next pass will find it.
+ */
+async function giveUp(row: ClaimedRow, message: string): Promise<Outcome> {
+  // Only the attempt holding the job may settle it, and for a whole new lease.
+  const { rowCount: held } = await pool.query(
+    `UPDATE outbox SET available_at = now() + make_interval(secs => $3), last_error = $4 WHERE ${HELD}`,
+    [row.id, row.claim_token, LEASE_SECONDS, message],
+  );
+  if (!held)
+    return superseded(row);
+
+  try {
+    await ON_ABANDONED[row.operation]?.({ schoolId: row.school_id, subjectId: row.subject_id });
+  }
+  catch (err) {
+    logger.error({ ...idsOf(row), error: errorLine(err) }, "Could not settle what failed work was about; trying again");
+    return "retried";
+  }
+
+  const { rowCount } = await pool.query(
+    `UPDATE outbox SET status = 'failed', completed_at = now() WHERE ${HELD}`,
+    [row.id, row.claim_token],
+  );
+  if (!rowCount)
+    return superseded(row);
+  reportFailed(row);
+  return "failed";
+}
+
 async function recordFailure(row: ClaimedRow, err: unknown): Promise<Outcome> {
   // The error's class, code and first line, never a query's parameters: a
   // guardian's phone number must not end up in this column.
   const message = errorLine(err);
 
-  if (row.attempts >= MAX_ATTEMPTS || err instanceof PermanentFailure) {
-    const { rowCount } = await pool.query(
-      `UPDATE outbox SET status = 'failed', completed_at = now(), last_error = $3 WHERE ${HELD}`,
-      [row.id, row.claim_token, message],
-    );
-    if (!rowCount)
-      return superseded(row);
-    reportFailed(row);
-    return "failed";
-  }
+  if (row.attempts >= MAX_ATTEMPTS || err instanceof PermanentFailure)
+    return giveUp(row, message);
 
   const { rowCount } = await pool.query(
     `UPDATE outbox SET available_at = now() + make_interval(secs => $3), last_error = $4 WHERE ${HELD}`,
@@ -196,17 +227,19 @@ async function recordFailure(row: ClaimedRow, err: unknown): Promise<Outcome> {
 
 /**
  * Works until nothing is due. `handlers` replaces the real ones, so a test can
- * make a call fail without reaching a provider.
+ * make a call fail without reaching a provider, or leave one out.
  */
 export async function drainOutbox(options: {
   handlers?: Partial<Record<OutboxOperation, OutboxHandler>>;
 } = {}): Promise<Record<Outcome, number>> {
   const handlers = { ...HANDLERS, ...options.handlers };
+  const known = Object.entries(handlers).filter(([, handler]) => handler).map(([operation]) => operation);
   const tally: Record<Outcome, number> = { done: 0, skipped: 0, retried: 0, failed: 0, superseded: 0 };
 
-  await failAbandoned();
+  for (let row = await claimAbandoned(known); row; row = await claimAbandoned(known))
+    tally[await giveUp(row, row.last_error ?? "The worker stopped during the final attempt")] += 1;
 
-  for (let row = await claimOne(); row; row = await claimOne()) {
+  for (let row = await claimOne(known); row; row = await claimOne(known)) {
     let outcome: Outcome;
     try {
       const reported = await handlers[row.operation]({

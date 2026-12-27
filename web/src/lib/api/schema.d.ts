@@ -1151,6 +1151,7 @@ export interface paths {
                             school: {
                                 name: string;
                                 county: string | null;
+                                renamedTo: string | null;
                             };
                             student: {
                                 name: string;
@@ -3383,7 +3384,7 @@ export interface paths {
                         };
                     };
                 };
-                /** @description This guardian record belongs to a different login */
+                /** @description This guardian record belongs to a different login, or the account has a phone number that is not on the record */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -3447,7 +3448,7 @@ export interface paths {
         put?: never;
         /**
          * Unlink a guardian from its portal account
-         * @description So that another account can be linked: the wrong one was, or the parent lost theirs. An account whose verified phone or email is still on the record can claim it again. To end somebody's access for good, deactivate their membership instead.
+         * @description So that another account can be linked: the wrong one was, or the parent lost theirs. Names the account, so that a request sent twice cannot unlink the one that took its place. An account whose verified phone or email is still on the record can claim it again. To end somebody's access for good, deactivate their membership instead.
          */
         post: {
             parameters: {
@@ -3458,7 +3459,14 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: never;
+            /** @description The account to unlink */
+            requestBody: {
+                content: {
+                    "application/json": {
+                        userId: string;
+                    };
+                };
+            };
             responses: {
                 /** @description The guardian, held by nobody */
                 200: {
@@ -3511,6 +3519,51 @@ export interface paths {
                     content: {
                         "application/json": {
                             message: string;
+                        };
+                    };
+                };
+                /** @description Another account holds this record now */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            message: string;
+                        };
+                    };
+                };
+                /** @description Validation error */
+                422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            /** @example false */
+                            success: boolean;
+                            /**
+                             * @example {
+                             *       "name": "ZodError",
+                             *       "issues": [
+                             *         {
+                             *           "code": "invalid_type",
+                             *           "path": [
+                             *             "userId"
+                             *           ],
+                             *           "message": "Invalid input: expected string, received undefined"
+                             *         }
+                             *       ]
+                             *     }
+                             */
+                            error: {
+                                issues: {
+                                    code: string;
+                                    path: (string | number)[];
+                                    message?: string;
+                                }[];
+                                name: string;
+                            };
                         };
                     };
                 };
@@ -7262,7 +7315,7 @@ export interface paths {
         put?: never;
         /**
          * Re-run automatic matching over the queue
-         * @description Worth running after the register changes: a child admitted late, or an admission number corrected, turns yesterday's unmatched payments into today's matches without anyone re-keying them. Only allocates what is unambiguous.
+         * @description Worth running after the register changes: a child admitted late, or an admission number corrected, turns yesterday's unmatched payments into today's matches without anyone re-keying them. Only allocates what is unambiguous, and leaves a payment somebody reversed for a person.
          *
          *     Sweeps a bounded batch and returns a cursor. Pass it back as `after` to continue — a queue deeper than one batch needs more than one call, and the cursor is what stops each call re-examining the same unmatchable rows at the front of it.
          */
@@ -12653,7 +12706,7 @@ export interface paths {
         put?: never;
         /**
          * Link this account to your guardian record
-         * @description Matches a VERIFIED phone number or email on your account against what the school recorded for you. Verified, because an unverified identifier would let anyone who knows a parent's number read their child's marks. A parent whose details differ from the school's records is linked by the office instead — see `POST /guardians/{id}/link`. So is one whose access the school has ended: claiming does not restore it.
+         * @description Matches a VERIFIED phone number or email on your account against what the school recorded for you. Verified, because an unverified identifier would let anyone who knows a parent's number read their child's marks. If the account has a phone number, that number must be on the record: a matching email is not enough, because whoever holds the number next can sign in to the account. A parent whose details differ from the school's records is linked by the office instead — see `POST /guardians/{id}/link`. So is one whose access the school has ended: claiming does not restore it.
          */
         post: {
             parameters: {

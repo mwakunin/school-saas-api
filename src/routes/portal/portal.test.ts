@@ -6,9 +6,11 @@ import type { TestUser } from "@/test/helpers";
 import app from "@/app";
 import db from "@/db";
 import { auditLog, enrollments, guardians, memberships, reportCards, studentGuardians, user } from "@/db/schema";
+import { redis } from "@/lib/redis";
 import {
   addMembership,
   backendPid,
+  lastCodeFor,
   makeInvoice,
   makePayment,
   makeSchool,
@@ -533,12 +535,19 @@ describe("parent portal", () => {
       const other = await signUpWithEmail(nextEmail());
       const office = jsonHeaders("alpha", ctx.office);
 
-      const unlinked = await post(`/guardians/${mine.guardian.id}/unlink`, {}, office);
+      const unlink = () => post(`/guardians/${mine.guardian.id}/unlink`, { userId: held.id }, office);
+
+      const unlinked = await unlink();
 
       expect(unlinked.status).toBe(200);
       expect((await unlinked.json()).userId).toBeNull();
       expect((await childrenSeenBy(held)).status).toBe(409);
       expect((await post(`/guardians/${mine.guardian.id}/link`, { email: other.email }, office)).status).toBe(200);
+      expect((await childrenSeenBy(other)).status).toBe(200);
+
+      // Sent again, because the first answer never arrived. The record is
+      // somebody else's by now, and they are not who it was meant for.
+      expect((await unlink()).status).toBe(409);
       expect((await childrenSeenBy(other)).status).toBe(200);
 
       const [entry] = await db.select().from(auditLog).where(eq(auditLog.action, "guardian.unlinked"));
@@ -550,9 +559,10 @@ describe("parent portal", () => {
       const mine = await ctx.family(nextPhone(), ["2026/001"]);
       const teacher = await signInAt(ctx.school.id, "teacher");
       const path = `/guardians/${mine.guardian.id}/unlink`;
+      const body = { userId: teacher.id };
 
-      expect((await post(path, {}, jsonHeaders("alpha", teacher))).status).toBe(403);
-      expect((await post(path, {}, jsonHeaders("alpha", ctx.office))).status).toBe(200);
+      expect((await post(path, body, jsonHeaders("alpha", teacher))).status).toBe(403);
+      expect((await post(path, body, jsonHeaders("alpha", ctx.office))).status).toBe(200);
       expect(await db.select().from(auditLog)).toEqual([]);
     });
   });
@@ -621,6 +631,76 @@ describe("parent portal", () => {
       await change({ phone: newPhone });
 
       expect((await childrenSeenBy(before)).status).toBe(200);
+    });
+
+    describe("when their account has an email address too", () => {
+      /** One account, opened with the email's password or a code to the phone. */
+      async function emailAndPhone() {
+        const ctx = await seed("alpha");
+        const [oldPhone, email] = [nextPhone(), nextEmail()];
+        const { guardian } = await ctx.family(oldPhone, ["2026/001"]);
+        await db.update(guardians).set({ email }).where(eq(guardians.id, guardian.id));
+        const parent = await signUpWithEmail(email);
+        await db.update(user).set({ emailVerified: true }).where(eq(user.id, parent.id));
+        return { ctx, guardian, parent, oldPhone, email };
+      }
+
+      async function addPhone(person: TestUser, phoneNumber: string) {
+        const headers = { ...jsonHeaders("alpha", person), origin: "http://alpha.localhost:9999" };
+        await post("/api/auth/phone-number/send-otp", { phoneNumber }, headers);
+        const added = await post(
+          "/api/auth/phone-number/verify",
+          { phoneNumber, code: lastCodeFor(phoneNumber), updatePhoneNumber: true },
+          headers,
+        );
+        expect(added.status).toBe(200);
+      }
+
+      const claimAs = async (person: TestUser) =>
+        (await post("/portal/claim", {}, jsonHeaders("alpha", person))).json();
+
+      it("keeps out whoever signs in to it with the old number", async () => {
+        const { ctx, guardian, parent, oldPhone, email } = await emailAndPhone();
+        await addPhone(parent, oldPhone);
+        expect((await claimAs(parent)).linked).toBe(1);
+        const office = jsonHeaders("alpha", ctx.office);
+        await app.request(`/guardians/${guardian.id}`, {
+          method: "PATCH",
+          headers: office,
+          body: JSON.stringify({ phone: nextPhone() }),
+        });
+
+        // The line is sold. Its new holder is let into the parent's account,
+        // whose address is still the one the school has.
+        await redis.del(`rl:phone-code-gap:${oldPhone}`);
+        const stranger = await signIn(oldPhone);
+        expect(stranger.id).toBe(parent.id);
+
+        expect((await claimAs(stranger)).linked).toBe(0);
+        expect((await childrenSeenBy(stranger)).status).toBe(409);
+        // Nor can the office hand it over without noticing.
+        const linked = await post(`/guardians/${guardian.id}/link`, { email }, office);
+        expect(linked.status).toBe(409);
+        expect((await linked.json()).message).toMatch(/phone number/);
+        expect((await childrenSeenBy(stranger)).status).toBe(409);
+      });
+
+      it("lets the parent back in once the new number is on it", async () => {
+        const { guardian, parent, oldPhone } = await emailAndPhone();
+        await addPhone(parent, oldPhone);
+        const newPhone = nextPhone();
+        await db.update(guardians).set({ phone: newPhone }).where(eq(guardians.id, guardian.id));
+        expect((await claimAs(parent)).linked).toBe(0);
+
+        await addPhone(parent, newPhone);
+
+        expect((await claimAs(parent)).linked).toBe(1);
+      });
+
+      it("goes by the email when there is no number to sign in with", async () => {
+        const { parent } = await emailAndPhone();
+        expect(await claimAs(parent)).toMatchObject({ linked: 1, matchedOn: ["email"] });
+      });
     });
 
     it("beats a claim on the old one made at the same moment", async () => {

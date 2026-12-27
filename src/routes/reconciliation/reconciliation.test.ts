@@ -513,6 +513,29 @@ describe("reconciliation", () => {
       expect(await db.select().from(payments)).toHaveLength(1);
     });
 
+    it("409s one the matcher takes while the bursar is choosing", async () => {
+      const { school, bursar, wanjiku, otieno, confirm } = await seed("alpha");
+      await confirm();
+      const [row] = await db.select().from(mpesaTransactions);
+
+      let request: Promise<Response> | undefined;
+      await runAsSchool(school.id, async (tx) => {
+        // As the matcher does: the confirmation is locked, then paid.
+        await tx.select().from(mpesaTransactions).where(eq(mpesaTransactions.id, row.id)).for("update");
+        const matcher = await backendPid(tx);
+        request = Promise.resolve(post(
+          `/mpesa/transactions/${row.id}/allocate`,
+          { studentId: otieno.id },
+          jsonHeaders("alpha", bursar),
+        ));
+        expect(await waitForBlockedBackend(matcher)).toBe(true);
+        await allocateTransaction(tx, { schoolId: school.id, transaction: row, studentId: wanjiku.id });
+      });
+
+      expect((await request)?.status).toBe(409);
+      expect(await db.select().from(payments)).toMatchObject([{ studentId: wanjiku.id }]);
+    });
+
     it("422s a student from another school", async () => {
       const alpha = await seed("alpha");
       const beta = await seed("beta");
@@ -774,6 +797,37 @@ describe("reconciliation", () => {
       const live = (await db.select().from(payments)).filter(p => p.reversedAt === null);
       expect(live).toHaveLength(1);
       expect(live[0].studentId).toBe(otieno.id);
+    });
+
+    it("leaves it to a person, though its reference still names the same child", async () => {
+      const { bursar, wanjiku, otieno, confirm } = await seed("alpha");
+      await confirm();
+      await drainOutbox();
+      const [matched] = await db.select().from(payments);
+      expect(matched.studentId).toBe(wanjiku.id);
+      // The worker stopped before it recorded the job done, so it will run again.
+      await db.update(outbox).set({ status: "pending", availableAt: new Date() });
+
+      await post(
+        `/payments/${matched.id}/reverse`,
+        { reason: "Meant for Otieno" },
+        jsonHeaders("alpha", bursar),
+      );
+      await drainOutbox();
+      const swept = await post("/mpesa/transactions/match", {}, jsonHeaders("alpha", bursar));
+
+      // Either would only have repeated what the bursar just undid.
+      expect(await swept.json()).toMatchObject({ examined: 0, allocated: 0, remaining: 0 });
+      expect(await db.select().from(payments)).toHaveLength(1);
+      const [waiting] = await db.select().from(mpesaTransactions);
+      expect(waiting.status).toBe("unmatched");
+
+      const byHand = await post(
+        `/mpesa/transactions/${waiting.id}/allocate`,
+        { studentId: otieno.id },
+        jsonHeaders("alpha", bursar),
+      );
+      expect(byHand.status).toBe(200);
     });
 
     it("keeps the reversed payment on the record", async () => {
@@ -1083,6 +1137,33 @@ describe("reconciliation", () => {
 
         const moved = await (await configure(admin, { registerUrls: false, shortcode: "600777" })).json();
         expect(moved).toMatchObject({ urlRegistration: "not_registered", urlsRegisteredAt: null });
+      });
+
+      it("does not register a number nobody asked it to", async () => {
+        const school = await makeSchool({ subdomain: "gamma" });
+        const admin = await signInAt(school.id, "admin");
+        const onRegister = vi.fn(accepted);
+        stubDaraja(onRegister);
+
+        // Registration was asked for on the first number only, and is still waiting.
+        await configure(admin);
+        await configure(admin, { registerUrls: false, shortcode: "600777" });
+        expect(await drainOutbox()).toMatchObject({ skipped: 1 });
+
+        expect(onRegister).not.toHaveBeenCalled();
+        expect(await settings(admin)).toMatchObject({ urlRegistration: "not_registered" });
+      });
+
+      it("does not show the old number's refusal beside the new number", async () => {
+        const school = await makeSchool({ subdomain: "gamma" });
+        const admin = await signInAt(school.id, "admin");
+        stubDaraja(() => Response.json({ errorMessage: "Invalid ShortCode" }, { status: 400 }));
+        await configure(admin);
+        await drainOutbox();
+
+        const moved = await (await configure(admin, { registerUrls: false, shortcode: "600777" })).json();
+        expect(moved).toMatchObject({ urlRegistration: "not_registered", urlRegistrationError: null });
+        expect(await settings(admin)).toMatchObject({ urlRegistration: "not_registered", urlRegistrationError: null });
       });
 
       it("does not mark a number registered that was saved while Safaricom answered", async () => {

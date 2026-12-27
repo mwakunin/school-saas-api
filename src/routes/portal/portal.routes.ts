@@ -60,6 +60,9 @@ export const claim = createRoute({
     "Matches a VERIFIED phone number or email on your account against what the "
     + "school recorded for you. Verified, because an unverified identifier "
     + "would let anyone who knows a parent's number read their child's marks. "
+    + "If the account has a phone number, that number must be on the record: a "
+    + "matching email is not enough, because whoever holds the number next can "
+    + "sign in to the account. "
     + "A parent whose details differ from the school's records is linked by "
     + "the office instead — see `POST /guardians/{id}/link`. So is one whose "
     + "access the school has ended: claiming does not restore it.",

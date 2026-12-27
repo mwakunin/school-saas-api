@@ -345,3 +345,7 @@ export const linkGuardianAccountSchema = toZodV4SchemaTyped(
   // Accounts hold it in lower case, however the parent typed it.
   z.object({ email: z.email().toLowerCase() }),
 );
+
+export const unlinkGuardianAccountSchema = toZodV4SchemaTyped(
+  z.object({ userId: z.string().min(1) }),
+);

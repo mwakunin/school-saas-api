@@ -1,6 +1,7 @@
 import { and, asc, eq, isNull } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 
+import type { SchoolHeading } from "@/lib/printed-page";
 import type { AppRouteHandler } from "@/lib/types";
 
 import db from "@/db";
@@ -32,22 +33,25 @@ import type { VerifyDocumentRoute } from "./verify.routes";
  */
 
 /**
- * The school a document was issued by.
+ * The school a document was issued by, named as the document names it.
  *
- * The only piece not held in a snapshot, and the only live read left here. A
- * school renaming itself is both rare and unlike the other changes: the
- * institution is the same one, and telling a verifier its current name is more
- * useful than its old one. Everything ABOUT the child comes from the frozen
- * document.
+ * A genuine card from a school that has since changed its name would look
+ * forged against today's one, so today's is given beside it instead. Documents
+ * frozen before snapshots kept the school print it as it is now
+ * (lib/printed-documents.ts), and so does this.
  */
-async function schoolFor(schoolId: string) {
-  const [row] = await db
+async function schoolFor(schoolId: string, snapshot: { school?: SchoolHeading }) {
+  const [now] = await db
     .select({ name: schools.name, county: schools.county })
     .from(schools)
     .where(eq(schools.id, schoolId))
     .limit(1);
 
-  return row ?? null;
+  if (!now)
+    return null;
+
+  const { name, county } = snapshot.school ?? now;
+  return { name, county, renamedTo: now.name === name ? null : now.name };
 }
 
 /**
@@ -152,7 +156,7 @@ export const verifyDocument: AppRouteHandler<VerifyDocumentRoute> = async (c) =>
   if (card) {
     const snapshot = card.snapshot as Record<string, unknown>;
     const context = contextFromSnapshot(snapshot);
-    const school = await schoolFor(card.schoolId);
+    const school = await schoolFor(card.schoolId, snapshot);
 
     if (!context || !school)
       return notFound();
@@ -222,7 +226,8 @@ export const verifyDocument: AppRouteHandler<VerifyDocumentRoute> = async (c) =>
 
     return c.json({
       documentType: "payment_receipt" as const,
-      school: { name: receipt.schoolName, county: receipt.county },
+      // Printed with today's name as well: a receipt freezes nothing.
+      school: { name: receipt.schoolName, county: receipt.county, renamedTo: null },
       student: {
         name: `${receipt.givenName} ${receipt.familyName}`,
         admissionNumber: receipt.admissionNumber,
@@ -259,7 +264,7 @@ export const verifyDocument: AppRouteHandler<VerifyDocumentRoute> = async (c) =>
   if (certificate) {
     const snapshot = certificate.snapshot as Record<string, unknown>;
     const context = contextFromSnapshot(snapshot);
-    const school = await schoolFor(certificate.schoolId);
+    const school = await schoolFor(certificate.schoolId, snapshot);
 
     if (!context || !school)
       return notFound();

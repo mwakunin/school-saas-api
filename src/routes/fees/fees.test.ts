@@ -1,5 +1,5 @@
-import { eq } from "drizzle-orm";
-import { beforeEach, describe, expect, it } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
@@ -218,6 +218,38 @@ describe("fees", () => {
       expect(first.created).toBe(3);
       expect(second.created).toBe(0);
       expect(second.skippedExisting).toBe(3);
+      expect(await db.select().from(invoices)).toHaveLength(3);
+    });
+
+    it("bills each child once when it is pressed twice at the same moment", async () => {
+      const { bursar, term1, setFees } = await seed("alpha");
+      await setFees([TUITION]);
+      const press = () => post("/invoices/generate", {
+        termId: term1.id,
+        issuedOn: "2026-01-06",
+      }, jsonHeaders("alpha", bursar));
+
+      // Nothing can be billed while this holds the table, so neither run can
+      // finish before the other has begun.
+      const both = await db.transaction(async (tx) => {
+        await tx.execute(sql`lock table ${invoices} in share mode`);
+        const pressed = Promise.all([press(), press()]);
+
+        await vi.waitFor(async () => {
+          const { rows } = await db.execute(sql`
+            select 1 from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock'`);
+          expect(rows).toHaveLength(2);
+        }, { timeout: 5_000 });
+
+        // In an object, or returning it would wait for it with the table held.
+        return { pressed };
+      });
+      const answers = await both.pressed;
+
+      expect(answers.map(r => r.status)).toEqual([200, 200]);
+      const created = await Promise.all(answers.map(async r => (await r.json()).created));
+      expect(created.sort()).toEqual([0, 3]);
       expect(await db.select().from(invoices)).toHaveLength(3);
     });
 

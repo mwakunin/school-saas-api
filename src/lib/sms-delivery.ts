@@ -102,7 +102,7 @@ export async function sendQueuedSms(job: {
   return "done";
 }
 
-/** The process stopped during the last attempt, so no other will settle this. */
+/** Nothing will try this again, so whatever the last attempt left is settled now. */
 export async function settleAbandonedSms(job: { schoolId: string; subjectId: string }) {
   await settle(job, { status: "unknown", statusReason: INTERRUPTED });
   await runAsSchool(job.schoolId, tx => tx

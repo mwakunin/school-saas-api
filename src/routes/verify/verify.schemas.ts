@@ -16,7 +16,13 @@ import { toZodV4SchemaTyped } from "@/lib/zod-utils";
  */
 const common = {
   documentType: z.enum(["report_card", "payment_receipt", "transition_certificate"]),
-  school: z.object({ name: z.string(), county: z.string().nullable() }),
+  school: z.object({
+    /** As the document has it, so a genuine one matches what is on the paper. */
+    name: z.string(),
+    county: z.string().nullable(),
+    /** The school's name today, when it is no longer the one on the document. */
+    renamedTo: z.string().nullable(),
+  }),
   student: z.object({
     name: z.string(),
     admissionNumber: z.string(),
