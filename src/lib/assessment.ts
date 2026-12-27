@@ -271,8 +271,8 @@ export async function computeTermResults(
   reduction: LevelReduction = "mode_ties_low",
 ): Promise<{ enrolments: number; results: number; cleared: number }> {
   /*
-   * The term row is this computation's lock, and `unpublishAssessment` takes
-   * the same one.
+   * The term row is this computation's lock, and `publishAssessment` and
+   * `unpublishAssessment` take the same one.
    *
    * A recompute reads every published assessment and then writes results over
    * many seconds. A withdrawal landing inside that window clears the stale
@@ -293,9 +293,8 @@ export async function computeTermResults(
   if (!term)
     return { enrolments: 0, results: 0, cleared: 0 };
 
-  // Whatever `unpublishAssessment` took down is worked out again below, or has
-  // no marks that count any more.
-  await db.update(terms).set({ resultsClearedAt: null }).where(eq(terms.id, termId));
+  // Whatever was finished or taken back since the last time is seen to below.
+  await db.update(terms).set({ resultsDueSince: null }).where(eq(terms.id, termId));
 
   /*
    * Everyone who was enrolled DURING the term, not everyone enrolled now.

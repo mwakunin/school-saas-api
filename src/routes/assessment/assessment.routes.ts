@@ -113,7 +113,7 @@ export const updateAssessment = createRoute({
     [HttpStatusCodes.OK]: jsonContent(assessmentDetailSchema, "The assessment"),
     [HttpStatusCodes.CONFLICT]: jsonContent(
       notFoundSchema,
-      "The assessment is published; unpublish it before changing it",
+      "The assessment is published or removed; undo that before changing it",
     ),
     [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
       createErrorSchema(updateAssessmentSchema),
@@ -135,7 +135,9 @@ export const saveScores = createRoute({
     + "Re-submitting replaces what was there, because correcting a mistyped "
     + "mark is the normal case. An absent pupil carries no mark and no level — "
     + "an absence is not a zero, and storing it as one drags a mean down for a "
-    + "paper the child never sat.",
+    + "paper the child never sat.\n\n"
+    + "With `was` on an entry, a mark that somebody else has changed since "
+    + "refuses the whole grid, so that no one's work is replaced unseen.",
   middleware: [teaching],
   request: {
     params: IdUUIDParamsSchema,
@@ -145,7 +147,7 @@ export const saveScores = createRoute({
     [HttpStatusCodes.OK]: jsonContent(saveScoresResultSchema, "What was saved"),
     [HttpStatusCodes.CONFLICT]: jsonContent(
       notFoundSchema,
-      "The assessment is published; unpublish it before changing marks",
+      "The assessment is published or removed, or somebody else changed one of these marks",
     ),
     [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
       createErrorSchema(saveScoresSchema),
@@ -168,7 +170,7 @@ export const publishAssessment = createRoute({
   request: { params: IdUUIDParamsSchema },
   responses: {
     [HttpStatusCodes.OK]: jsonContent(assessmentDetailSchema, "Published"),
-    [HttpStatusCodes.CONFLICT]: jsonContent(notFoundSchema, "Already published"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(notFoundSchema, "Already published, or removed"),
     ...errorResponses,
   },
 });
@@ -183,6 +185,38 @@ export const unpublishAssessment = createRoute({
   responses: {
     [HttpStatusCodes.OK]: jsonContent(assessmentDetailSchema, "Withdrawn"),
     [HttpStatusCodes.CONFLICT]: jsonContent(notFoundSchema, "Not published"),
+    ...errorResponses,
+  },
+});
+
+export const voidAssessment = createRoute({
+  tags,
+  method: "post",
+  path: "/assessments/{id}/void",
+  summary: "Remove one that was set up by mistake",
+  description:
+    "Takes it off the lists, and nobody can mark or publish it any more. It is "
+    + "not deleted, and its marks stay with it, so `restore` puts it back. One "
+    + "that is published has to be unpublished first.",
+  middleware: [teaching],
+  request: { params: IdUUIDParamsSchema },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(assessmentDetailSchema, "Removed"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(notFoundSchema, "Published, or removed already"),
+    ...errorResponses,
+  },
+});
+
+export const restoreAssessment = createRoute({
+  tags,
+  method: "post",
+  path: "/assessments/{id}/restore",
+  summary: "Put back an assessment that was removed",
+  middleware: [teaching],
+  request: { params: IdUUIDParamsSchema },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(assessmentDetailSchema, "Back on the lists, with its marks"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(notFoundSchema, "It was not removed"),
     ...errorResponses,
   },
 });
@@ -291,7 +325,8 @@ export const updateReportCard = createRoute({
     "Until it is released. The results on it are frozen already and stay so; "
     + "these are what people write on it afterwards. A class teacher writes on "
     + "their own class's cards, and only an administrator writes the head's "
-    + "comment.",
+    + "comment.\n\n"
+    + "With `was`, what somebody else has written since is not replaced.",
   middleware: [teaching],
   request: {
     params: IdUUIDParamsSchema,
@@ -299,7 +334,7 @@ export const updateReportCard = createRoute({
   },
   responses: {
     [HttpStatusCodes.OK]: jsonContent(reportCardSchema, "As it is now"),
-    [HttpStatusCodes.CONFLICT]: jsonContent(notFoundSchema, "Released already"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(notFoundSchema, "Released already, or somebody else wrote there"),
     [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
       createErrorSchema(updateReportCardSchema),
       "Validation error",
@@ -501,6 +536,8 @@ export type GetAssessmentRoute = typeof getAssessment;
 export type SaveScoresRoute = typeof saveScores;
 export type PublishAssessmentRoute = typeof publishAssessment;
 export type UnpublishAssessmentRoute = typeof unpublishAssessment;
+export type VoidAssessmentRoute = typeof voidAssessment;
+export type RestoreAssessmentRoute = typeof restoreAssessment;
 export type ComputeResultsRoute = typeof computeResults;
 export type ListTermResultsRoute = typeof listTermResults;
 export type FinaliseReportCardRoute = typeof finaliseReportCard;

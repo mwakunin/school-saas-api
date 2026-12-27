@@ -75,6 +75,15 @@ export const scoreEntrySchema = z.object({
   level: performanceLevel.optional(),
   isAbsent: z.boolean().default(false),
   comment: z.string().max(1000).optional(),
+  /**
+   * What the sheet showed here before this was typed. Given that, a mark that
+   * somebody else has changed since is not replaced: the whole grid is refused.
+   */
+  was: z.object({
+    rawScore: z.number().nullable(),
+    level: performanceLevel.nullable(),
+    isAbsent: z.boolean(),
+  }).optional(),
 }).refine(
   v => !v.isAbsent || (v.rawScore === undefined && v.level === undefined),
   { message: "An absent pupil has no mark and no level — an absence is not a zero" },
@@ -114,6 +123,8 @@ export const listAssessmentsQuerySchema = z.object({
   learningAreaId: z.uuid().optional(),
   streamId: z.uuid().optional(),
   publishedOnly: z.stringbool().default(false),
+  /** Those that were removed, in place of those that were not. */
+  voided: z.stringbool().default(false),
 });
 
 export const termResultSchema = toZodV4SchemaTyped(rawTermResult);
@@ -202,15 +213,23 @@ export const finaliseReportCardSchema = toZodV4SchemaTyped(
     ),
 );
 
-/** What is written on a card after its results are frozen. Null takes something off again. */
+/** What people write on a card, which its results do not say. Null takes something off again. */
+const written = z.object({
+  classTeacherComment: z.string().max(2000).nullable().optional(),
+  headComment: z.string().max(2000).nullable().optional(),
+  attendancePresent: z.number().int().min(0).max(400).nullable().optional(),
+  attendanceTotal: z.number().int().min(0).max(400).nullable().optional(),
+});
+
 export const updateReportCardSchema = toZodV4SchemaTyped(
-  z.object({
-    classTeacherComment: z.string().max(2000).nullable().optional(),
-    headComment: z.string().max(2000).nullable().optional(),
-    attendancePresent: z.number().int().min(0).max(400).nullable().optional(),
-    attendanceTotal: z.number().int().min(0).max(400).nullable().optional(),
+  written.extend({
+    /**
+     * What the card showed there before this was typed. Given that, what
+     * somebody else has written since is not replaced.
+     */
+    was: written.optional(),
   }).refine(
-    changes => Object.values(changes).some(value => value !== undefined),
+    ({ was: _was, ...changes }) => Object.values(changes).some(value => value !== undefined),
     { message: "Send at least one thing to change" },
   ),
 );
