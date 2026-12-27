@@ -324,13 +324,13 @@ describe("academic spine", () => {
     });
 
     // `user` belongs to every school, so the foreign key alone accepts these.
-    it("refuses a class teacher who does not work at the school", async () => {
+    it("refuses a class teacher who does not work at the school, or is nobody", async () => {
       const alpha = await makeSchool({ subdomain: "alpha" });
       const beta = await makeSchool({ subdomain: "beta" });
       const headers = jsonHeaders("alpha", await signInAt(alpha.id, "admin"));
       const stream = await makeStream(alpha, 4, "Blue");
 
-      for (const stranger of [await signInAt(beta.id, "teacher"), await signInAt(alpha.id, "guardian")]) {
+      for (const stranger of [await signInAt(beta.id, "teacher"), await signInAt(alpha.id, "guardian"), { id: "" }]) {
         const moved = await app.request(`/streams/${stream.id}`, { method: "PATCH", headers, body: JSON.stringify({ classTeacherId: stranger.id }) });
         const made = await app.request("/streams", {
           method: "POST",

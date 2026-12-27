@@ -254,6 +254,12 @@ describe("the demo tenant", () => {
       expect(cards.length).toBeGreaterThan(20);
       const released = cards.filter((c: { releasedAt: string | null }) => c.releasedAt);
       expect(released.length).toBeGreaterThan(20);
+
+      // The two figures the seed prints.
+      const all = (await Promise.all(summary.finishedTermIds.map(id => head.get(`/report-cards?termId=${id}`)))).flat();
+      const waiting = all.filter((c: { releasedAt: string | null }) => !c.releasedAt);
+      expect(waiting).toHaveLength(summary.waitingCards);
+      expect(all.length - waiting.length).toBe(summary.releasedCards);
     });
 
     it("froze a position and a level into each one", async () => {

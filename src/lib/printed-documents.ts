@@ -102,7 +102,14 @@ export async function reportCardDocument(db: AppDb, card: typeof reportCards.$in
         ...remark("Head teacher's comment", card.headComment),
         signatures("Class teacher", "Head teacher"),
       ],
-      verificationCode: card.verificationCode,
+      // The code would vouch for comments that can still change.
+      verificationCode: card.releasedAt && card.verificationCode,
+      invalid: card.releasedAt
+        ? undefined
+        : {
+            stamp: "NOT RELEASED",
+            reason: "The school has not released this report card yet. Its comments and attendance can still change.",
+          },
     }),
   };
 }
@@ -182,7 +189,7 @@ export async function receiptDocument(db: AppDb, { id }: { id: string }): Promis
       ],
       body: standing,
       verificationCode: payment.verificationCode,
-      withdrawn: payment.reversedAt
+      invalid: payment.reversedAt
         ? {
             stamp: "REVERSED",
             reason: `This payment was reversed on ${printedDay(businessDay(payment.reversedAt))} and no longer counts. ${payment.reversalReason}`,

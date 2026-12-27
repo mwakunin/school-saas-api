@@ -26,6 +26,9 @@ export const assessmentDetailSchema = toZodV4SchemaTyped(
   }),
 );
 
+/** Kept to two decimal places, so anything smaller would be stored as nothing. */
+const weight = z.number().min(0.01).max(100);
+
 export const createAssessmentSchema = toZodV4SchemaTyped(
   z.object({
     termId: z.uuid(),
@@ -36,7 +39,7 @@ export const createAssessmentSchema = toZodV4SchemaTyped(
     kind: z.enum(["exam", "cat", "project", "practical", "observation", "national"]),
     /** Null for pure observation, which produces a level and no mark. */
     maxScore: z.number().int().positive().max(1000).optional(),
-    weight: z.number().positive().max(100).optional(),
+    weight: weight.optional(),
     administeredOn: z.iso.date().optional(),
   }),
 );
@@ -50,7 +53,7 @@ export const updateAssessmentSchema = toZodV4SchemaTyped(
     title: z.string().min(1).max(200),
     kind: z.enum(["exam", "cat", "project", "practical", "observation", "national"]),
     maxScore: z.number().int().positive().max(1000).nullable(),
-    weight: z.number().positive().max(100).nullable(),
+    weight: weight.nullable(),
     administeredOn: z.iso.date().nullable(),
   }).partial().refine(
     v => Object.values(v).some(value => value !== undefined),

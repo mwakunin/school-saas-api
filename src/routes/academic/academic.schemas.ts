@@ -68,7 +68,7 @@ export const createStreamSchema = toZodV4SchemaTyped(
     gradeLevelId: z.uuid(),
     academicYearId: z.uuid(),
     name: z.string().min(1).max(50),
-    classTeacherId: z.string().optional(),
+    classTeacherId: z.string().min(1).optional(),
   }),
 );
 
@@ -77,7 +77,7 @@ export const updateStreamSchema = toZodV4SchemaTyped(
   z.object({
     name: z.string().trim().min(1).max(50).optional(),
     /** Null for a class with no teacher yet. */
-    classTeacherId: z.string().nullable().optional(),
+    classTeacherId: z.string().min(1).nullable().optional(),
   }).refine(
     v => Object.values(v).some(x => x !== undefined),
     { message: "No updates provided" },

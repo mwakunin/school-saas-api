@@ -1,11 +1,11 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
 import db from "@/db";
-import { auditLog, enrollments, guardians, learningAreas, memberships, reportCards, schools, studentGuardians, termResults, user } from "@/db/schema";
+import { auditLog, enrollments, guardians, invoiceLines, invoices, learningAreas, memberships, reportCards, schools, studentGuardians, termResults, user } from "@/db/schema";
 import { redis } from "@/lib/redis";
 import {
   addMembership,
@@ -386,6 +386,28 @@ describe("parent portal", () => {
       expect(fees.payToAccount).toBe("2026/001");
       // What it is for, so that a parent does not have to ask.
       expect(fees.invoices).toMatchObject([{ termNumber: 1, year: 2026, lines: [{ description: "Tuition", amountCents: 1_500_000 }] }]);
+    });
+
+    it("shows a bill that adds up, while a charge is being added to it", async () => {
+      const ctx = await seed("alpha");
+      const phone = nextPhone();
+      const { children: [mine] } = await ctx.family(phone, ["2026/001"]);
+      const invoice = await makeInvoice(ctx.school, mine, { totalCents: 1_000_000 });
+      const parent = await guardianLogin(ctx.school.id, phone);
+      await post("/portal/claim", {}, jsonHeaders("alpha", parent));
+
+      let asked!: Promise<Response>;
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`LOCK TABLE invoice_lines IN ACCESS EXCLUSIVE MODE`);
+        asked = app.request(`/portal/children/${mine.id}/fees`, { headers: tenantHeaders("alpha", parent) }) as Promise<Response>;
+        expect(await waitForBlockedBackend(await backendPid(tx))).toBe(true);
+        await tx.insert(invoiceLines).values({ schoolId: ctx.school.id, invoiceId: invoice.id, description: "Transport", amountCents: 500_000 });
+        await tx.update(invoices).set({ totalCents: 1_500_000 }).where(eq(invoices.id, invoice.id));
+      });
+
+      const [bill] = (await (await asked).json()).invoices;
+      expect(bill.totalCents).toBe(1_500_000);
+      expect(bill.lines).toHaveLength(2);
     });
 
     it("gives a position only where the school publishes them", async () => {

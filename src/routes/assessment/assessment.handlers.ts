@@ -665,7 +665,14 @@ export const finaliseReportCard: TenantRouteHandler<FinaliseReportCardRoute> = a
       isNotNull(assessmentScores.level),
     ))
     // Strand by strand, since a sub-strand's own sequence starts again in each.
-    .orderBy(asc(sql`coalesce(${strand.sequence}, ${competencies.sequence})`), asc(strand.id), asc(competencies.sequence));
+    // Two with the same sequence go by title, as they do in the curriculum.
+    .orderBy(
+      asc(sql`coalesce(${strand.sequence}, ${competencies.sequence})`),
+      asc(sql`coalesce(${strand.title}, ${competencies.title})`),
+      asc(strand.id),
+      asc(competencies.sequence),
+      asc(competencies.title),
+    );
 
   const byArea = new Map<string, typeof breakdown>();
   for (const row of breakdown) {
@@ -897,15 +904,15 @@ export const getReportCard: TenantRouteHandler<GetReportCardRoute> = async (c) =
    * in hand at render time; making it fetch a second endpoint is how a report
    * card ends up printed without one. Built from the stored code rather than
    * minted here, so reprinting the same card always carries the same QR.
+   *
+   * None before release: until then the comments can still change, and the
+   * code would vouch for a page that no longer says the same.
    */
+  const code = row.releasedAt && row.verificationCode;
   return c.json({
     ...row,
-    verificationUrl: row.verificationCode
-      ? verificationUrlFor(row.verificationCode)
-      : null,
-    verificationQrSvg: row.verificationCode
-      ? await qrSvgFor(row.verificationCode)
-      : null,
+    verificationUrl: code ? verificationUrlFor(code) : null,
+    verificationQrSvg: code ? await qrSvgFor(code) : null,
   }, HttpStatusCodes.OK);
 };
 

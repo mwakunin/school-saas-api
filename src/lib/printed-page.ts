@@ -21,10 +21,10 @@ export interface PrintedPage {
    */
   fields: [label: string, value: string | null | undefined][];
   body: Content[];
-  /** Null on a payment recorded before receipts carried one. */
+  /** Null on a payment recorded before receipts carried one, and on a card not released yet. */
   verificationCode: string | null;
-  /** For a document that is genuine and no longer good. */
-  withdrawn?: { stamp: string; reason: string };
+  /** For a document that does not count: not any more, or not yet. */
+  invalid?: { stamp: string; reason: string };
 }
 
 const MARGIN = 40;
@@ -35,7 +35,7 @@ const RED = "#b00020";
 
 /** The page every document shares: school, title, content, and the QR that proves it. */
 export function printedPage(page: PrintedPage): TDocumentDefinitions {
-  const { school, verificationCode, withdrawn } = page;
+  const { school, verificationCode, invalid } = page;
   const fields = page.fields.filter(([, value]) => value);
   const [[, name], [, admissionNumber]] = fields;
 
@@ -44,7 +44,7 @@ export function printedPage(page: PrintedPage): TDocumentDefinitions {
     pageSize: "A4",
     pageMargins: [MARGIN, MARGIN, MARGIN, 100],
     defaultStyle: { font: "Roboto", fontSize: 10 },
-    watermark: withdrawn ? { text: withdrawn.stamp, color: RED, opacity: 0.15, bold: true } : undefined,
+    watermark: invalid ? { text: invalid.stamp, color: RED, opacity: 0.15, bold: true } : undefined,
     content: [
       { text: school.name, fontSize: 16, bold: true },
       { text: [school.postalAddress, school.county, school.phone].filter(Boolean).join(" · "), color: GREY, margin: [0, 0, 0, 16] },
@@ -55,7 +55,7 @@ export function printedPage(page: PrintedPage): TDocumentDefinitions {
         ],
         margin: [0, 0, 0, 12],
       },
-      ...(withdrawn ? [{ text: withdrawn.reason, bold: true, color: RED, margin: [0, 0, 0, 12] } satisfies Content] : []),
+      ...(invalid ? [{ text: invalid.reason, bold: true, color: RED, margin: [0, 0, 0, 12] } satisfies Content] : []),
       {
         table: { widths: ["auto", "*"], body: fields.map(([label, value]) => [{ text: label, color: GREY }, value!]) },
         layout: "noBorders",

@@ -47,7 +47,8 @@ export interface SeedSummary {
   pupils: number;
   streams: number;
   assessments: number;
-  reportCards: number;
+  releasedCards: number;
+  waitingCards: number;
   invoices: number;
   unmatched: number;
   certificates: number;
@@ -130,7 +131,8 @@ export async function seedDemo(): Promise<SeedSummary> {
     // Every one of them, including last year's — a printed figure that is
     // quietly short is worse than no figure.
     assessments: history.assessments + current.published + 1 + leavers.assessments,
-    reportCards: history.reportCards,
+    releasedCards: history.releasedCards,
+    waitingCards: history.waitingCards,
     invoices: fees.invoicesGenerated,
     unmatched: fees.stillUnmatched,
     certificates: leavers.certificatesIssued,
@@ -242,7 +244,7 @@ async function main() {
   await outboxIdle();
 
   say(`\n  ${summary.pupils} pupils in ${summary.streams} classes`);
-  say(`  ${summary.assessments} assessments, ${summary.reportCards} released report cards`);
+  say(`  ${summary.assessments} assessments, ${summary.releasedCards} released report cards, ${summary.waitingCards} waiting for the head`);
   say(`  ${summary.invoices} invoices, ${summary.unmatched} payments awaiting reconciliation\n`);
 
   say("  Terms:");

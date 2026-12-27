@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, asc, eq, isNotNull, isNull } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 
 import type { SchoolHeading } from "@/lib/printed-page";
@@ -147,10 +147,12 @@ export const verifyDocument: AppRouteHandler<VerifyDocumentRoute> = async (c) =>
     );
 
   // --------------------------------------------------------------- report card
+  // Issued once released. Before that its comments and attendance can still
+  // change, and "valid" beside new ones would call the paper a forgery.
   const [card] = await db
     .select()
     .from(reportCards)
-    .where(eq(reportCards.verificationCode, code))
+    .where(and(eq(reportCards.verificationCode, code), isNotNull(reportCards.releasedAt)))
     .limit(1);
 
   if (card) {
@@ -180,7 +182,7 @@ export const verifyDocument: AppRouteHandler<VerifyDocumentRoute> = async (c) =>
       },
       term: term ? { number: term.number, year: term.year } : null,
       className: context.className,
-      issuedAt: card.finalisedAt?.toISOString() ?? null,
+      issuedAt: card.releasedAt!.toISOString(),
       summary: {
         learningAreas: snapshot.learningAreas ?? [],
         levelReduction: snapshot.levelReduction ?? null,

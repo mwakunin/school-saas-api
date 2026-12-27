@@ -83,7 +83,7 @@ async function setup() {
   return { school, student, placement };
 }
 
-async function makeCard(ctx: Awaited<ReturnType<typeof setup>>, overrides: Partial<ReportCardSnapshot> = {}) {
+async function makeCard(ctx: Awaited<ReturnType<typeof setup>>, overrides: Partial<ReportCardSnapshot> = {}, releasedAt: Date | null = new Date()) {
   const [card] = await db.insert(reportCards).values({
     schoolId: ctx.school.id,
     enrollmentId: ctx.placement.id,
@@ -93,6 +93,7 @@ async function makeCard(ctx: Awaited<ReturnType<typeof setup>>, overrides: Parti
     attendancePresent: 58,
     attendanceTotal: 62,
     finalisedAt: new Date(),
+    releasedAt,
     verificationCode: "abcdefghijklmnopqrstuvwxyzA",
   }).returning();
   return card;
@@ -165,6 +166,13 @@ describe("printed documents", () => {
       expect(footer(await draw(reportCardDocument, card))).toMatchObject({
         columns: [{ qr: expect.stringContaining(url) }, { stack: [{}, { text: expect.stringContaining(url) }] }, { text: "Page 1 of 2" }],
       });
+    });
+
+    it("says it is not released yet, and carries no code until it is", async () => {
+      const doc = await draw(reportCardDocument, await makeCard(await setup(), {}, null));
+      expect(doc.definition.watermark).toMatchObject({ text: "NOT RELEASED" });
+      expect(page(doc)).toContain("The school has not released this report card yet. Its comments and attendance can still change.");
+      expect(footer(doc)).toMatchObject({ columns: [{ text: "" }, { text: "Page 1 of 2" }] });
     });
 
     it("says whose it is on every page after the first", async () => {

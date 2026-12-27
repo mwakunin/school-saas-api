@@ -418,23 +418,23 @@ export const childFees: TenantRouteHandler<ChildFeesRoute> = async (c) => {
   const balances = await balancesFor(db, [id]);
   const balance = balances.get(id);
 
+  // The lines come in the same statement as the total they add up to. Read
+  // apart, a charge added in between would show beside the total before it.
   const billed = await db
-    .select({ invoice: invoices, termNumber: terms.number, year: academicYears.year })
+    .select({
+      invoice: invoices,
+      termNumber: terms.number,
+      year: academicYears.year,
+      line: { description: invoiceLines.description, amountCents: invoiceLines.amountCents },
+    })
     .from(invoices)
     .innerJoin(terms, eq(invoices.termId, terms.id))
     .innerJoin(academicYears, eq(terms.academicYearId, academicYears.id))
+    .leftJoin(invoiceLines, eq(invoiceLines.invoiceId, invoices.id))
     .where(eq(invoices.studentId, id))
     .orderBy(desc(invoices.issuedOn));
 
-  const lines = await db
-    .select({
-      invoiceId: invoiceLines.invoiceId,
-      description: invoiceLines.description,
-      amountCents: invoiceLines.amountCents,
-    })
-    .from(invoiceLines)
-    .innerJoin(invoices, eq(invoiceLines.invoiceId, invoices.id))
-    .where(eq(invoices.studentId, id));
+  const bills = new Map(billed.map(row => [row.invoice.id, row]));
 
   const received = await db
     .select()
@@ -450,14 +450,12 @@ export const childFees: TenantRouteHandler<ChildFeesRoute> = async (c) => {
     // beside the balance is the cheapest thing we can do about the unmatched
     // queue: most of what lands there is a reference typed from memory.
     payToAccount: child.admissionNumber,
-    invoices: billed.map(({ invoice: i, termNumber, year }) => ({
+    invoices: [...bills.values()].map(({ invoice: i, termNumber, year }) => ({
       id: i.id,
       termId: i.termId,
       termNumber,
       year,
-      lines: lines
-        .filter(line => line.invoiceId === i.id)
-        .map(({ description, amountCents }) => ({ description, amountCents })),
+      lines: billed.flatMap(({ invoice, line }) => invoice.id === i.id && line ? [line] : []),
       totalCents: i.totalCents,
       issuedOn: i.issuedOn,
       dueOn: i.dueOn,

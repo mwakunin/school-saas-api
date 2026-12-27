@@ -7,6 +7,7 @@ import app from "@/app";
 import db from "@/db";
 import {
   assessmentScores,
+  competencies,
   enrollments,
   learningAreas,
   reportCards,
@@ -382,6 +383,17 @@ describe("assessment", () => {
         kind: "exam",
         streamId: ctx.blue.id,
       });
+    });
+
+    it("refuses a weight too small to be kept", async () => {
+      const ctx = await seed("alpha");
+      const headers = jsonHeaders("alpha", ctx.teacher);
+      const { id, ...assessment } = await makeAssessment(ctx, { weight: 0.01 });
+      expect(assessment.weight).toBe("0.01");
+
+      expect((await patch(`/assessments/${id}`, { weight: 0.004 }, headers)).status).toBe(422);
+      const { termId, learningAreaId, title, kind } = assessment;
+      expect((await post("/assessments", { termId, learningAreaId, title, kind, weight: 0.004 }, headers)).status).toBe(422);
     });
 
     it("keeps the total at or above the highest mark entered", async () => {
@@ -1022,6 +1034,18 @@ describe("assessment", () => {
 
     it("prints the strands in the order of the curriculum", async () => {
       const ctx = await seed("alpha");
+      // Two strands with the same number, which the curriculum puts by title,
+      // and an id for the second that would put it first.
+      const values = { schoolId: ctx.school.id, learningAreaId: ctx.maths.id };
+      await db.insert(competencies).values([
+        { ...values, id: "ffffffff-ffff-4fff-8fff-ffffffffffff", title: "Angles", sequence: 90 },
+        { ...values, id: "00000000-0000-4000-8000-000000000000", title: "Bearings", sequence: 90 },
+      ]);
+      ctx.subStrands.push(...await db.insert(competencies).values([
+        { ...values, parentId: "ffffffff-ffff-4fff-8fff-ffffffffffff", title: "Measuring angles", sequence: 2 },
+        { ...values, parentId: "00000000-0000-4000-8000-000000000000", title: "Reading a compass", sequence: 1 },
+      ]).returning());
+
       const observation = await makeAssessment(ctx, { title: "Project", kind: "observation", maxScore: undefined });
       await put(`/assessments/${observation.id}/scores`, {
         scores: ctx.subStrands.toReversed().map((strand: { id: string }) => ({ enrollmentId: ctx.pupils[0].enrolmentId, competencyId: strand.id, level: "meeting" })),

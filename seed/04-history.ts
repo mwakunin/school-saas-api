@@ -54,7 +54,7 @@ export async function seedHistory(
   curriculum: Curriculum,
   register: Register,
   options: HistoryOptions,
-): Promise<{ assessments: number; reportCards: number }> {
+): Promise<{ assessments: number; releasedCards: number; waitingCards: number }> {
   const rng = new Rng(90210);
   const ability = abilities(register.pupils);
   const teacher = ctx.api("teacher");
@@ -64,7 +64,8 @@ export async function seedHistory(
   const observed = curriculum.areas.find(a => a.name === OBSERVED)!;
 
   let assessments = 0;
-  let reportCards = 0;
+  let releasedCards = 0;
+  let waitingCards = 0;
 
   // Terms 1 and 2. Term 3 is in progress and belongs to 06-current.ts.
   for (const term of ctx.terms.filter(t => t.number <= 2)) {
@@ -187,12 +188,16 @@ export async function seedHistory(
 
         // Released, because a finished term's report card that parents cannot
         // see is a half-finished demo.
-        if (!waiting)
+        if (waiting) {
+          waitingCards += 1;
+        }
+        else {
           await head.post(`/report-cards/${card.id}/release`);
-        reportCards += 1;
+          releasedCards += 1;
+        }
       }
     }
   }
 
-  return { assessments, reportCards };
+  return { assessments, releasedCards, waitingCards };
 }
