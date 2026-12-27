@@ -31,16 +31,13 @@ const subdomain = z.string()
 const rawSelectSchool = createSelectSchema(schools);
 
 /**
- * What the superadmin plane returns about a school.
- *
- * `mpesaCredentials` is omitted deliberately, not incidentally: it holds a
- * school's Daraja secrets, and no listing screen has any use for it. Omitting
- * at the schema means a future handler that selects the whole row still cannot
- * leak it through this response.
+ * What the superadmin plane returns about a school: neither its Daraja
+ * credentials nor its callback token, which no screen here has any use for.
+ * The handlers do not read them either.
  */
-export const selectSchoolSchema = toZodV4SchemaTyped(
-  rawSelectSchool.omit({ mpesaCredentials: true }),
-);
+const schoolForOperator = rawSelectSchool.omit({ mpesaCredentials: true, mpesaCallbackToken: true });
+
+export const selectSchoolSchema = toZodV4SchemaTyped(schoolForOperator);
 
 export const createSchoolSchema = toZodV4SchemaTyped(
   z.object({
@@ -69,7 +66,7 @@ export const updateSchoolStatusSchema = toZodV4SchemaTyped(
 /** What onboarding created, so the operator can see the spine actually exists. */
 export const onboardedSchoolSchema = toZodV4SchemaTyped(
   z.object({
-    school: rawSelectSchool.omit({ mpesaCredentials: true }),
+    school: schoolForOperator,
     seeded: z.object({
       academicYear: z.number().int(),
       terms: z.number().int(),

@@ -132,7 +132,9 @@ describe("superadmin plane", () => {
         boss.headers,
       );
 
-      expect(await res.json()).not.toHaveProperty("school.mpesaCredentials");
+      const { school } = await res.json();
+      expect(school).not.toHaveProperty("mpesaCredentials");
+      expect(school).not.toHaveProperty("mpesaCallbackToken");
     });
 
     it("leaves no term marked current", async () => {
@@ -288,19 +290,28 @@ describe("superadmin plane", () => {
       expect(body.map((s: { name: string }) => s.name)).toEqual(["Alpha", "Beta"]);
     });
 
-    it("withholds M-Pesa credentials from the listing", async () => {
+    it("withholds a school's M-Pesa secrets, in the list and when its status changes", async () => {
       const boss = await signIn(nextPhone(), "superadmin");
       const alpha = await makeSchool({ subdomain: "alpha" });
       await db
         .update(schools)
-        .set({ mpesaCredentials: "super-secret-daraja-blob" })
+        .set({ mpesaShortcode: "600638", mpesaCredentials: "super-secret-daraja-blob", mpesaCallbackToken: "the-callback-token" })
         .where(eq(schools.id, alpha.id));
 
-      const res = await app.request("/superadmin/schools", {
+      const list = await app.request("/superadmin/schools", {
         headers: boss.headers,
       });
+      const change = await app.request(`/superadmin/schools/${alpha.id}/status`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json", ...boss.headers },
+        body: JSON.stringify({ status: "active" }),
+      });
 
-      expect(await res.text()).not.toContain("super-secret-daraja-blob");
+      for (const res of [list, change]) {
+        const text = await res.text();
+        expect(text).toContain("600638");
+        expect(text).not.toMatch(/super-secret-daraja-blob|the-callback-token/);
+      }
     });
 
     it("reports a seeded year that a tenant request would also see", async () => {

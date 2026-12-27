@@ -1,4 +1,4 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, getTableColumns } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
@@ -33,18 +33,21 @@ import type {
  * `db-access.test.ts` enforces it.
  */
 
+/**
+ * Everything but a school's two M-Pesa secrets, which are never read here. A
+ * response schema describes an answer and does not trim it, so this is what
+ * keeps them out. Whoever holds a callback token can file made-up payments,
+ * and this list has every school in it.
+ */
+const { mpesaCredentials: _credentials, mpesaCallbackToken: _token, ...schoolForOperator } = getTableColumns(schools);
+
 export const list: AppRouteHandler<ListRoute> = async (c) => {
   const rows = await db
-    .select()
+    .select(schoolForOperator)
     .from(schools)
     .orderBy(asc(schools.name));
 
-  // Drop the Daraja secrets before they reach a response. The select schema
-  // omits them too — this is the second of the two, because a leak here costs
-  // a school its payment credentials.
-  const safe = rows.map(({ mpesaCredentials: _omit, ...rest }) => rest);
-
-  return c.json(safe, HttpStatusCodes.OK);
+  return c.json(rows, HttpStatusCodes.OK);
 };
 
 export const create: AppRouteHandler<CreateRoute> = async (c) => {
@@ -63,7 +66,7 @@ export const create: AppRouteHandler<CreateRoute> = async (c) => {
           email: body.email,
           status: body.status,
         })
-        .returning();
+        .returning(schoolForOperator);
 
       const [academicYear] = await tx
         .insert(academicYears)
@@ -99,10 +102,8 @@ export const create: AppRouteHandler<CreateRoute> = async (c) => {
       // Streams are deliberately not seeded: how a school divides a grade into
       // classes ("Blue"/"East"/"A", or not at all) is local, and guessing
       // creates rows an admin then has to find and delete.
-      const { mpesaCredentials: _omit, ...safeSchool } = school;
-
       return {
-        school: safeSchool,
+        school,
         seeded: {
           academicYear: year,
           terms: insertedTerms.length,
@@ -132,7 +133,7 @@ export const setStatus: AppRouteHandler<SetStatusRoute> = async (c) => {
     .update(schools)
     .set({ status })
     .where(eq(schools.id, id))
-    .returning();
+    .returning(schoolForOperator);
 
   if (!updated) {
     return c.json(
@@ -141,9 +142,7 @@ export const setStatus: AppRouteHandler<SetStatusRoute> = async (c) => {
     );
   }
 
-  const { mpesaCredentials: _omit, ...safe } = updated;
-
-  return c.json(safe, HttpStatusCodes.OK);
+  return c.json(updated, HttpStatusCodes.OK);
 };
 
 export const grantMembership: AppRouteHandler<GrantMembershipRoute> = async (c) => {
