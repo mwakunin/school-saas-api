@@ -124,6 +124,30 @@ export const smsListSchema = toZodV4SchemaTyped(
   }),
 );
 
+export const listSmsBatchesQuerySchema = z.object({
+  kind: z.enum(["results", "fees", "announcement"]).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+
+export const smsBatchesSchema = toZodV4SchemaTyped(
+  z.object({
+    batches: z.array(z.object({
+      batchId: z.uuid(),
+      kind: z.enum(["results", "fees", "announcement"]),
+      queuedAt: z.iso.datetime(),
+      /** Who sent it. */
+      requestedByName: z.string().nullable(),
+      messages: z.number().int(),
+      costCents: z.number().int(),
+      byStatus: z.partialRecord(z.enum(SMS_STATUSES), z.number().int()),
+      /** One of its texts, because two batches in a week are told apart by what they said. */
+      sample: z.string(),
+    })),
+    total: z.number().int(),
+  }),
+);
+
 /** Africa's Talking delivery report. Field names are theirs, not ours. */
 export const deliveryReportSchema = z.object({
   id: z.string(),

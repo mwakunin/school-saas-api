@@ -239,6 +239,7 @@ export async function seedFees(
    * term does not show better.
    */
   let paymentsRecorded = 0;
+  const slips = new Set<string>();
   const arrears = new Set<string>();
 
   for (const term of ctx.terms.filter(t => t.number <= 2)) {
@@ -268,13 +269,20 @@ export async function seedFees(
       if (amountCents <= 0)
         continue;
 
+      const method = rng.chance(0.7) ? "bank" : "cash";
+      // A bank never prints one number twice, and the API asks about it.
+      let slip: string;
+      do slip = `SLIP${rng.int(100_000, 999_999)}`;
+      while (slips.has(slip));
+      slips.add(slip);
+
       // Record first, allocate second — the two acts are separate endpoints
       // now, and the seed exercises both the way a bursar would.
       const payment = await bursar.post("/payments", {
         studentId: pupil.id,
-        method: rng.chance(0.7) ? "bank" : "cash",
+        method,
         amountCents,
-        reference: `SLIP${rng.int(100_000, 999_999)}`,
+        reference: slip,
         receivedAt: instant(offsets.startsOn + rng.int(3, 40)).toISOString(),
       });
 

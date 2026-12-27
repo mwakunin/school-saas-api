@@ -169,6 +169,11 @@ export const recordPaymentSchema = toZodV4SchemaTyped(
     amountCents: wholeShillings(z.number()).positive(),
     reference: z.string().max(100).optional(),
     receivedAt: z.iso.datetime().optional(),
+    /**
+     * Two children can be paid for with one slip, so a payment that looks like
+     * one recorded already is asked about rather than refused. This answers.
+     */
+    recordAnyway: z.boolean().default(false),
   }),
 );
 

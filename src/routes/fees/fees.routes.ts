@@ -300,7 +300,12 @@ export const recordPayment = createRoute({
     + "Needs an `Idempotency-Key`: a double click and a second equal payment "
     + "look the same, and only the caller knows which it is. Sent again with "
     + "the same key, the payment is not recorded twice — the first answer comes "
-    + "back, marked `Idempotent-Replayed`.",
+    + "back, marked `Idempotent-Replayed`.\n\n"
+    + "Money that looks like a payment recorded already is answered with 422 "
+    + "on `recordAnyway`, and a message that names the earlier one: the same "
+    + "reference, or the same amount for the same child on the same day when "
+    + "the two references do not tell them apart. Sent again with "
+    + "`recordAnyway: true`, it is recorded.",
   middleware: [money, requireIdempotencyKey()],
   request: {
     headers: idempotencyKeySchema,
@@ -311,7 +316,7 @@ export const recordPayment = createRoute({
     [HttpStatusCodes.CONFLICT]: jsonContent(conflictSchema, "The Idempotency-Key was used for a different request"),
     [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
       createErrorSchema(recordPaymentSchema),
-      "Validation error, no Idempotency-Key, or the student belongs to another school",
+      "Validation error, no Idempotency-Key, the student belongs to another school, or it looks like a payment recorded already",
     ),
     ...errorResponses,
   },

@@ -12,6 +12,7 @@ router.use(withMembership);
 router
   .openapi(routes.resultsNotice, handlers.resultsNotice)
   .openapi(routes.feeReminders, handlers.feeReminders)
-  .openapi(routes.listSms, handlers.listSms);
+  .openapi(routes.listSms, handlers.listSms)
+  .openapi(routes.listSmsBatches, handlers.listSmsBatches);
 
 export default router;

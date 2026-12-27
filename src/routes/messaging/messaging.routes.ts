@@ -16,8 +16,10 @@ import { requireIdempotencyKey } from "@/middlewares/idempotency";
 import {
   broadcastResultSchema,
   feeReminderSchema,
+  listSmsBatchesQuerySchema,
   listSmsQuerySchema,
   resultsNoticeSchema,
+  smsBatchesSchema,
   smsListSchema,
 } from "./messaging.schemas";
 
@@ -116,6 +118,24 @@ export const listSms = createRoute({
   },
 });
 
+export const listSmsBatches = createRoute({
+  tags,
+  method: "get",
+  path: "/sms/batches",
+  summary: "Every time the school texted its families",
+  description:
+    "One line for each send, with who sent it, how many texts it was, where "
+    + "they got to and what they cost. The texts themselves are on "
+    + "`GET /sms?batchId=`.",
+  middleware: [anyStaff],
+  request: { query: listSmsBatchesQuerySchema },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(smsBatchesSchema, "Sends, newest first"),
+    ...errorResponses,
+  },
+});
+
 export type ResultsNoticeRoute = typeof resultsNotice;
 export type FeeRemindersRoute = typeof feeReminders;
 export type ListSmsRoute = typeof listSms;
+export type ListSmsBatchesRoute = typeof listSmsBatches;
