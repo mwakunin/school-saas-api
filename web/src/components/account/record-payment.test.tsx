@@ -1,7 +1,9 @@
 import { screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { expect, it, vi } from "vitest";
 
-import { fakeApi, show } from "@/test/fake-api";
+import { SESSION_CHANNEL } from "@/lib/session";
+import { fakeApi, Leavable, show } from "@/test/fake-api";
 
 import { RecordPayment } from "./record-payment";
 
@@ -87,6 +89,84 @@ it("stays in doubt when the second try is only refused", async () => {
 
   await waitFor(() => expect(onDone).toHaveBeenCalled());
   expect(calls[2]).toEqual(calls[0]);
+});
+
+/** The account page, which opens and closes the form. */
+function Page() {
+  const [open, setOpen] = useState(true);
+  return open
+    ? <RecordPayment student={mark} onDone={() => setOpen(false)} onCancel={() => setOpen(false)} />
+    : <button type="button" onClick={() => setOpen(true)}>Record a payment</button>;
+}
+
+it("is still in doubt when it is closed and opened again", async () => {
+  let presses = 0;
+  const calls = fakeApi({ "POST /payments": () => (presses += 1) === 1 ? "nothing" : recorded });
+  const { user } = show(<Page />);
+
+  await user.type(screen.getByLabelText("Amount in shillings"), "12000");
+  await user.selectOptions(screen.getByLabelText("How it was paid"), "Cheque");
+  await user.type(screen.getByLabelText("Cheque number"), "000412");
+  await user.click(screen.getByRole("button", { name: /^Record/ }));
+  await user.click(await screen.findByRole("button", { name: "Close and look at the account" }));
+  await user.click(screen.getByRole("button", { name: "Record a payment" }));
+
+  // It says what is in doubt, and offers no way to make a second payment of it.
+  await screen.findByText(/KES\s12,000 may or may not be recorded/);
+  expect(screen.getByLabelText<HTMLInputElement>("Amount in shillings").value).toBe("12,000");
+  expect(screen.getByLabelText<HTMLInputElement>("Cheque number").value).toBe("000412");
+  expect(screen.getByLabelText("Amount in shillings").matches(":disabled")).toBe(true);
+  await user.click(screen.getByRole("button", { name: "Send it again" }));
+  await user.click(await screen.findByRole("button", { name: "Record a payment" }));
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toEqual(calls[0]);
+
+  // Settled, so the next one starts empty.
+  expect(screen.getByLabelText<HTMLInputElement>("Amount in shillings").value).toBe("");
+});
+
+it("is in doubt when the page was left before the answer came", async () => {
+  let presses = 0;
+  const calls = fakeApi({ "POST /payments": () => (presses += 1) === 1 ? new Promise(() => {}) : recorded });
+  const { user } = show(<Leavable><Page /></Leavable>);
+
+  await user.type(screen.getByLabelText("Amount in shillings"), "12000");
+  await user.click(screen.getByRole("button", { name: /^Record/ }));
+  await user.click(screen.getByRole("button", { name: "Go elsewhere" }));
+  await user.click(screen.getByRole("button", { name: "Come back" }));
+  await user.click(screen.getByRole("button", { name: "Send it again" }));
+
+  await screen.findByRole("button", { name: "Record a payment" });
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toEqual(calls[0]);
+});
+
+it("does not hand one person's payment to the next to sign in", async () => {
+  fakeApi({ "POST /payments": "nothing" });
+  const { user } = show(<Page />);
+  await user.type(screen.getByLabelText("Amount in shillings"), "12000");
+  await user.click(screen.getByRole("button", { name: /^Record/ }));
+  await user.click(await screen.findByRole("button", { name: "Close and look at the account" }));
+
+  const other = new BroadcastChannel(SESSION_CHANNEL);
+  other.postMessage(null);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  other.close();
+
+  await user.click(screen.getByRole("button", { name: "Record a payment" }));
+  expect(screen.getByLabelText<HTMLInputElement>("Amount in shillings").value).toBe("");
+});
+
+it("asks before the page is left while it is in doubt", async () => {
+  fakeApi({ "POST /payments": "nothing" });
+  const { user } = open();
+  const asks = () => !window.dispatchEvent(new Event("beforeunload", { cancelable: true }));
+
+  await user.type(screen.getByLabelText("Amount in shillings"), "12000");
+  expect(asks()).toBe(false);
+  await user.click(screen.getByRole("button", { name: /^Record/ }));
+  await screen.findByText(/may or may not be recorded/);
+  expect(asks()).toBe(true);
 });
 
 it("can be corrected after a refusal", async () => {

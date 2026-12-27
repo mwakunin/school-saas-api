@@ -9,11 +9,17 @@ import { answer, NoAnswer } from "@/lib/api/answer";
 import { api } from "@/lib/api/client";
 import { counted } from "@/lib/counted";
 import { toFirstProblem } from "@/lib/first-problem";
-import { centsTyped, kes } from "@/lib/money";
+import { centsTyped, kes, shillings } from "@/lib/money";
 import { useOneAct } from "@/lib/one-act";
 import { phone } from "@/lib/phone";
 import { classBalances } from "@/lib/queries";
 import { dearCharacters, type ReminderRequest, type ReminderResult, SKIPPED, USUAL_WORDS } from "@/lib/reminders";
+
+/** What was asked for, and who would get it. */
+interface Looked {
+  request: ReminderRequest;
+  result: ReminderResult;
+}
 
 export default function Reminders() {
   return (
@@ -26,9 +32,22 @@ export default function Reminders() {
 function Compose() {
   const router = useRouter();
   const classes = useQuery(classBalances);
-  const [who, setWho] = useState(useSearchParams().get("class") ?? "");
-  const [least, setLeast] = useState("100");
-  const [words, setWords] = useState(USUAL_WORDS);
+
+  const send = useOneAct({
+    name: "reminders",
+    send: (key, { request }: Looked) => answer(api.POST("/sms/fee-reminders", {
+      params: { header: { "idempotency-key": key } },
+      body: { ...request, dryRun: false },
+    })),
+    onDone: sent => router.push(`/reminders/${sent.batchId}`),
+  });
+
+  // As this page starts out, unless it was left before anybody knew whether the texts had gone.
+  const asked = send.sent?.request;
+  const chosen = useSearchParams().get("class") ?? "";
+  const [who, setWho] = useState(asked ? asked.gradeLevelId ? `grade:${asked.gradeLevelId}` : asked.streamId ?? "" : chosen);
+  const [least, setLeast] = useState(asked?.minBalanceCents === undefined ? "100" : shillings(asked.minBalanceCents));
+  const [words, setWords] = useState(asked?.message ?? USUAL_WORDS);
   const [checked, setChecked] = useState(false);
 
   const leastCents = centsTyped(least);
@@ -40,19 +59,13 @@ function Compose() {
   const dear = dearCharacters(words);
 
   const preview = useMutation({
-    mutationFn: async (request: ReminderRequest) => ({
+    mutationFn: async (request: ReminderRequest): Promise<Looked> => ({
       request,
       result: await answer(api.POST("/sms/fee-reminders", { body: { ...request, dryRun: true } })),
     }),
   });
 
-  const send = useOneAct({
-    send: (key, body: ReminderRequest) => answer(api.POST("/sms/fee-reminders", {
-      params: { header: { "idempotency-key": key } },
-      body: { ...body, dryRun: false },
-    })),
-    onDone: sent => router.push(`/reminders/${sent.batchId}`),
-  });
+  const looked = send.sent ?? preview.data;
 
   /** A preview says what would be sent, so changing anything means looking again. */
   const changing = <T,>(set: (value: T) => void) => (value: T) => {
@@ -135,20 +148,20 @@ function Compose() {
             </Notice>
           )}
           <Problem error={preview.error} />
-          {!preview.data && <Button type="submit" busy={preview.isPending && "Checking…"}>See who would get it</Button>}
+          {!looked && <Button type="submit" busy={preview.isPending && "Checking…"}>See who would get it</Button>}
         </fieldset>
       </form>
 
-      {preview.data && <Preview {...preview.data} send={send} />}
+      {looked && <Preview looked={looked} send={send} />}
     </>
   );
 }
 
-function Preview({ request, result, send }: {
-  request: ReminderRequest;
-  result: ReminderResult;
-  send: { press: (body: ReminderRequest) => void; isPending: boolean; error: unknown; inDoubt: boolean };
+function Preview({ looked, send }: {
+  looked: Looked;
+  send: { press: (looked: Looked) => void; isPending: boolean; error: unknown; inDoubt: boolean };
 }) {
+  const { result } = looked;
   const texts = counted(result.recipients, "text", "texts");
 
   return (
@@ -174,7 +187,7 @@ function Preview({ request, result, send }: {
       {!(send.error instanceof NoAnswer) && <Problem error={send.error} />}
 
       {result.recipients > 0 && (
-        <Button onClick={() => send.press(request)} busy={send.isPending && "Sending…"}>
+        <Button onClick={() => send.press(looked)} busy={send.isPending && "Sending…"}>
           {send.inDoubt ? "Send it again" : `Send ${texts}`}
         </Button>
       )}

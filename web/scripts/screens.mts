@@ -103,6 +103,12 @@ async function open(page: Page, link: ReturnType<Page["locator"]>, ready: RegExp
   await page.getByText(ready).first().waitFor();
 }
 
+const jobs = SCREENS.filter(s => !ONLY || new RegExp(ONLY).test(s.name)).flatMap(screen => SIZES.map(size => ({ screen, size })));
+if (jobs.length === 0) {
+  console.error(`No screen has "${ONLY}" in its name. They are: ${SCREENS.map(s => s.name).join(", ")}.`);
+  process.exit(1);
+}
+
 mkdirSync("screenshots", { recursive: true });
 const browser = await chromium.launch({ executablePath: CHROMIUM });
 const wrong: string[] = [];
@@ -117,8 +123,6 @@ await entry.getByLabel("Password").fill(PASSWORD);
 await entry.getByRole("button", { name: "Sign in" }).click();
 await entry.getByRole("navigation", { name: "Main" }).waitFor();
 await entry.close();
-
-const jobs = SCREENS.filter(s => !ONLY || new RegExp(ONLY).test(s.name)).flatMap(screen => SIZES.map(size => ({ screen, size })));
 
 async function look({ screen, size: { name: size, width, height } }: typeof jobs[number]) {
   const where = `${screen.name} (${size})`;

@@ -40,6 +40,25 @@ it("offers no way to load a sheet with something to put right", async () => {
   expect(screen.queryByRole("button", { name: /^Load/ })).toBeNull();
 });
 
+it("does not send somebody to correct a sheet that may have been loaded", async () => {
+  let loaded = false;
+  fakeApi({ [LOAD]: ({ body }) => {
+    if (!(body as { dryRun: boolean }).dryRun) {
+      loaded = true;
+      return "nothing";
+    }
+    return { status: 200, body: loaded ? { ...fine, problems: [{ row: 2, column: "admission_number", message: "1 is already on the register" }] } : fine };
+  } });
+  const { user } = show(<AddPupils />);
+
+  await user.upload(screen.getByLabelText("Your sheet"), sheet());
+  await user.click(await screen.findByRole("button", { name: "Load 1 pupil" }));
+  await screen.findByText("1 is already on the register");
+  expect(screen.getByText(/the sheet was loaded, and there is nothing to correct/)).toBeTruthy();
+  expect(screen.queryByText(/Nothing has been loaded/)).toBeNull();
+  expect(screen.queryByText(/to put right/)).toBeNull();
+});
+
 it("checks the sheet again when loading it got no answer", async () => {
   const calls = fakeApi({ [LOAD]: ({ body }) => (body as { dryRun: boolean }).dryRun ? { status: 200, body: fine } : "nothing" });
   const { user } = show(<AddPupils />);

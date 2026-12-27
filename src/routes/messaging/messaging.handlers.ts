@@ -413,7 +413,8 @@ export const listSms: TenantRouteHandler<ListSmsRoute> = async (c) => {
     .select()
     .from(smsMessages)
     .where(where)
-    .orderBy(desc(smsMessages.queuedAt))
+    // A batch is queued all at once, so the time alone would let pages overlap.
+    .orderBy(desc(smsMessages.queuedAt), asc(smsMessages.id))
     .limit(query.limit)
     .offset(query.offset);
 

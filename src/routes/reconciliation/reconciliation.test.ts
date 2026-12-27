@@ -877,6 +877,26 @@ describe("reconciliation", () => {
       expect(await db.select().from(mpesaTransactions)).toHaveLength(1);
     });
 
+    it("does not put back one that was put back and matched a moment earlier", async () => {
+      const { bursar, confirm } = await seed("alpha");
+      await confirm({ BillRefNumber: "RENT" });
+      const [row] = await db.select().from(mpesaTransactions);
+      await db.update(mpesaTransactions).set({ status: "rejected", statusReason: "rent" }).where(eq(mpesaTransactions.id, row.id));
+
+      let second!: Promise<Response>;
+      await db.transaction(async (tx) => {
+        // Somebody else puts it back and matches it.
+        await tx.update(mpesaTransactions).set({ status: "allocated", statusReason: null }).where(eq(mpesaTransactions.id, row.id));
+        const pid = await backendPid(tx);
+        second = post(`/mpesa/transactions/${row.id}/requeue`, {}, jsonHeaders("alpha", bursar)) as Promise<Response>;
+        expect(await waitForBlockedBackend(pid)).toBe(true);
+      });
+
+      expect((await second).status).toBe(409);
+      const [after] = await db.select().from(mpesaTransactions);
+      expect(after.status).toBe("allocated");
+    });
+
     it("refuses to set aside money that is already allocated", async () => {
       const { bursar, wanjiku, confirm } = await seed("alpha");
       await confirm();

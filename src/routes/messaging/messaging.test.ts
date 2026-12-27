@@ -594,6 +594,29 @@ describe("messaging", () => {
       expect(listed.totalCostCents).toBe(160);
     });
 
+    it("shows each text of a batch once, however it is paged through", async () => {
+      const ctx = await seed("alpha");
+      const batchId = crypto.randomUUID();
+      // Written together, so they were all queued at the same moment.
+      const rows = await db.insert(smsMessages).values(Array.from({ length: 40 }, (_, i) => ({
+        schoolId: ctx.school.id,
+        toPhone: `+2547200001${String(i).padStart(2, "0")}`,
+        body: "Dear parent",
+        batchId,
+        kind: "fees" as const,
+      }))).returning({ id: smsMessages.id });
+
+      const seen: string[] = [];
+      for (let offset = 0; offset < 40; offset += 7) {
+        const { messages } = await (await app.request(`/sms?batchId=${batchId}&limit=7&offset=${offset}`, {
+          headers: tenantHeaders("alpha", ctx.bursar),
+        })).json();
+        seen.push(...messages.map((m: { id: string }) => m.id));
+      }
+
+      expect(seen).toEqual(rows.map(r => r.id).toSorted());
+    });
+
     it("reports nothing spent as zero rather than as unknown", async () => {
       const ctx = await seed("alpha");
 

@@ -53,6 +53,7 @@ export default function AddPupils() {
   }
 
   const found = check.data;
+  const mayBeLoaded = load.error instanceof NoAnswer;
 
   return (
     <>
@@ -74,15 +75,16 @@ export default function AddPupils() {
       </div>
 
       {check.isPending && <p role="status">{`Checking ${file?.name}…`}</p>}
-      {load.error instanceof NoAnswer
+      {mayBeLoaded
         ? (
             <Notice tone="problem" role="alert">
-              There was no answer, so the pupils may or may not be loaded. The sheet has been checked again: if it now says
-              they are already on the register, they were.
+              There was no answer, so the pupils may or may not be loaded. Checking the sheet again tells you which: if it
+              says they are already on the register, the sheet was loaded, and there is nothing to correct.
             </Notice>
           )
         : <Problem error={load.error} />}
       <Problem error={check.error} />
+      {check.error && file && <Button look="plain" onClick={() => check.mutate(file.csv)}>Check it again</Button>}
 
       {found && file && (
         <section aria-label="What is in the sheet" className="space-y-5">
@@ -91,11 +93,13 @@ export default function AddPupils() {
                 <>
                   <div role="status">
                     <h2 className="text-owed">
-                      {`${counted(found.problems.length, "thing", "things")} to put right in ${file.name}`}
+                      {mayBeLoaded
+                        ? `What ${file.name} says now`
+                        : `${counted(found.problems.length, "thing", "things")} to put right in ${file.name}`}
                     </h2>
                   </div>
-                  <p>Nothing has been loaded. Correct these in the sheet, save it, and choose it again.</p>
-                  <Rows rows={found.problems} caption="What to put right" />
+                  {!mayBeLoaded && <p>Nothing has been loaded. Correct these in the sheet, save it, and choose it again.</p>}
+                  <Rows rows={found.problems} caption={mayBeLoaded ? "What was found" : "What to put right"} />
                 </>
               )
             : (

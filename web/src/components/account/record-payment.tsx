@@ -9,7 +9,7 @@ import { api } from "@/lib/api/client";
 import type { paths } from "@/lib/api/schema";
 import { receivedOn, today } from "@/lib/dates";
 import { toFirstProblem } from "@/lib/first-problem";
-import { centsTyped, kes } from "@/lib/money";
+import { centsTyped, kes, shillings } from "@/lib/money";
 import { useOneAct } from "@/lib/one-act";
 import { MONEY } from "@/lib/queries";
 
@@ -35,10 +35,22 @@ export function RecordPayment({ student, onDone, onCancel }: {
 }) {
   const client = useQueryClient();
   const heading = useRef<HTMLHeadingElement>(null);
-  const [method, setMethod] = useState<Method>("cash");
-  const [amount, setAmount] = useState("");
-  const [reference, setReference] = useState("");
-  const [date, setDate] = useState(() => today());
+
+  const record = useOneAct({
+    name: `payment for ${student.id}`,
+    send: (key, body: Recorded) => answer(api.POST("/payments", { params: { header: { "idempotency-key": key } }, body })),
+    onDone: async (payment) => {
+      await client.invalidateQueries({ queryKey: MONEY });
+      onDone(payment.id);
+    },
+  });
+
+  // Empty, unless this form was closed before anybody knew what became of it.
+  const { sent } = record;
+  const [method, setMethod] = useState<Method>(sent?.method ?? "cash");
+  const [amount, setAmount] = useState(sent ? shillings(sent.amountCents) : "");
+  const [reference, setReference] = useState(sent?.reference ?? "");
+  const [date, setDate] = useState(() => today(sent?.receivedAt ? new Date(sent.receivedAt) : undefined));
   const [checked, setChecked] = useState(false);
 
   useEffect(() => heading.current?.focus(), []);
@@ -46,14 +58,6 @@ export function RecordPayment({ student, onDone, onCancel }: {
   const cents = centsTyped(amount);
   const amountProblem = cents === null || cents === 0 ? "Type the amount in whole shillings, such as 12,000." : null;
   const dateProblem = !date || date > today() ? "Choose the day it was received, today or earlier." : null;
-
-  const record = useOneAct({
-    send: (key, body: Recorded) => answer(api.POST("/payments", { params: { header: { "idempotency-key": key } }, body })),
-    onDone: async (payment) => {
-      await client.invalidateQueries({ queryKey: MONEY });
-      onDone(payment.id);
-    },
-  });
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();

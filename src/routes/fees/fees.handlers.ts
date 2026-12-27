@@ -1157,14 +1157,6 @@ export const studentAccount: TenantRouteHandler<StudentAccountRoute> = async (c)
     .where(and(eq(studentGuardians.studentId, id), eq(studentGuardians.receivesInvoices, true)))
     .orderBy(desc(studentGuardians.isPrimary), asc(guardians.name));
 
-  const billed = await db
-    .select({ id: invoices.id, year: academicYears.year, termNumber: terms.number })
-    .from(invoices)
-    .innerJoin(terms, eq(invoices.termId, terms.id))
-    .innerJoin(academicYears, eq(terms.academicYearId, academicYears.id))
-    .where(eq(invoices.studentId, id))
-    .orderBy(asc(academicYears.year), asc(terms.number));
-
   const received = await db
     .select()
     .from(payments)
@@ -1187,6 +1179,15 @@ export const studentAccount: TenantRouteHandler<StudentAccountRoute> = async (c)
       isNull(payments.reversedAt),
     ))
     .orderBy(asc(allocations.allocatedAt), asc(allocations.id));
+
+  // After the allocations, so the bill behind each one has been read too.
+  const billed = await db
+    .select({ id: invoices.id, year: academicYears.year, termNumber: terms.number })
+    .from(invoices)
+    .innerJoin(terms, eq(invoices.termId, terms.id))
+    .innerJoin(academicYears, eq(terms.academicYearId, academicYears.id))
+    .where(eq(invoices.studentId, id))
+    .orderBy(asc(academicYears.year), asc(terms.number));
 
   const details = await invoiceDetailsFor(db, billed.map(i => i.id));
   const termOf = new Map(billed.map(({ id: invoiceId, ...term }) => [invoiceId, term]));

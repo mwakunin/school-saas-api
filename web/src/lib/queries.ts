@@ -21,6 +21,8 @@ export const classBalances = queryOptions({
 export const paymentsIn = (status: "unmatched" | "rejected" | "allocated", q: string, limit: number) => queryOptions({
   queryKey: [...MONEY, "payments", status, q, limit],
   queryFn: () => answer(api.GET("/mpesa/transactions", { params: { query: { status, q: q || undefined, limit } } })),
+  // Payments arrive while nobody is looking.
+  refetchInterval: status === "unmatched" && 60_000,
 });
 
 export const queueSize = queryOptions({
@@ -31,7 +33,6 @@ export const queueSize = queryOptions({
     );
     return { unmatchedCount, unmatchedCents };
   },
-  // Payments arrive while nobody is looking.
   refetchInterval: 60_000,
 });
 

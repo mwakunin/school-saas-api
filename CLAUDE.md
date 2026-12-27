@@ -729,7 +729,8 @@ The seed prints a **running order** alongside the data it describes — which re
 What `web/` holds to:
 
 - **No answer is not a no.** The API undoes what it was doing before it answers 500, so that is a refusal and nothing was saved. A dropped connection or a proxy's 502 says nothing either way (`NoAnswer` in `lib/api/answer.ts`). A form that gets one says it may have been done.
-- **A payment and a batch of texts go through `useOneAct`** (`lib/one-act.ts`). After no answer it can only send exactly the same thing again, under the same `Idempotency-Key`. A corrected body would be a second payment.
+- **A payment and a batch of texts go through `useOneAct`** (`lib/one-act.ts`). After no answer it can only send exactly the same thing again, under the same `Idempotency-Key`. A corrected body would be a second payment. Closing the form or leaving the page does not end the doubt: what was sent is kept until it is settled, and the form opens with it.
+- **What one person saw or began never passes to the next.** Every tab shares one session, so signing in or out tells the other tabs, and they empty themselves and ask again who this is (`lib/session.ts`).
 - **The screens work nothing out.** Balances, counts and who may do what come from the API. The gate decides what to draw, never what is allowed.
 - **The API's types are generated** from its own description, and CI fails when they are out of date (`web/README.md`).
 - **Say what happened to the person's work**, in the words they use at the counter: pupil, term, class, paid. No status codes, no field names, and nothing that says only "error".

@@ -120,7 +120,7 @@ export function Slip({ transaction, onDone }: {
         {match.error instanceof NoAnswer
           ? (
               <Notice tone="problem" role="alert">
-                There was no answer. If this payment is still here, it is not matched, and you can press again.
+                There was no answer, so this payment may already be matched. You can press again: it cannot be matched twice.
               </Notice>
             )
           : <Problem error={match.error ?? null} />}

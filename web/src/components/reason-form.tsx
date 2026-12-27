@@ -2,9 +2,10 @@
 
 import { type FormEvent, useEffect, useRef, useState } from "react";
 
+import { NoAnswer } from "@/lib/api/answer";
 import { toFirstProblem } from "@/lib/first-problem";
 
-import { Button, Problem, TextField } from "./ui";
+import { Button, Notice, Problem, TextField } from "./ui";
 
 /** An action that needs its reason written down, opened in place under what it is about. */
 export function ReasonForm({ title, explain, label, action, doing, undo, pending, error, onSubmit, onCancel }: {
@@ -47,7 +48,13 @@ export function ReasonForm({ title, explain, label, action, doing, undo, pending
         onChange={e => setReason(e.target.value)}
         problem={checked && !reason.trim() ? "Write a few words, so the next person knows." : null}
       />
-      <Problem error={error} />
+      {error instanceof NoAnswer
+        ? (
+            <Notice tone="problem" role="alert">
+              There was no answer, so this may or may not be done. You can press again: it will not be done twice.
+            </Notice>
+          )
+        : <Problem error={error} />}
       <div className="flex flex-wrap gap-3">
         <Button type="submit" look={undo ? "undo" : "main"} busy={pending && doing}>{action}</Button>
         <Button look="plain" onClick={onCancel} disabled={pending}>Cancel</Button>

@@ -36,6 +36,31 @@ it("does not call it sent when nothing went", async () => {
   expect(await screen.findByRole("heading", { name: "None of these texts was sent" })).toBeTruthy();
 });
 
+it("does not say a text was not sent when nobody knows", async () => {
+  batchOf(text("a", "unknown"), text("b", "failed"));
+  expect(await screen.findByRole("heading", { name: "0 of 2 texts sent, and 1 may have gone" })).toBeTruthy();
+});
+
+it("shows the rest of a large batch when asked", async () => {
+  const all = Array.from({ length: 320 }, (_, i) => text(`t${i}`, i === 319 ? "failed" : "delivered", i === 319 ? "The number is not in use" : null));
+  fakeApi({
+    "GET /sms": ({ query }) => ({ status: 200, body: {
+      messages: all.slice(Number(query.offset), Number(query.offset) + Number(query.limit)),
+      total: 320,
+      totalCostCents: 80,
+      byStatus: { delivered: 319, failed: 1 },
+    } }),
+  });
+  const { user } = show(<Batch />);
+
+  await screen.findByText("These are the first 200 of 320.");
+  expect(screen.queryByText("The number is not in use")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Show more" }));
+  expect(await screen.findByText("The number is not in use")).toBeTruthy();
+  expect(screen.getAllByRole("rowheader")).toHaveLength(320);
+  expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
+});
+
 it("says how many are still to go", async () => {
   batchOf(text("a", "delivered"), text("b", "queued"));
   expect(await screen.findByRole("heading", { name: "1 text still to go" })).toBeTruthy();

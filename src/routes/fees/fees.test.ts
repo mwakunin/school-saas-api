@@ -7,6 +7,7 @@ import app from "@/app";
 import db from "@/db";
 import { allocations, guardians, invoiceLines, invoices, payments, studentGuardians, students } from "@/db/schema";
 import {
+  backendPid,
   makeAllocation,
   makeInvoice,
   makePayment,
@@ -16,6 +17,7 @@ import {
   resetDb,
   signInAt,
   tenantHeaders,
+  waitForBlockedBackend,
 } from "@/test/helpers";
 
 /**
@@ -1202,6 +1204,39 @@ describe("fees", () => {
       const body = await (await account("alpha", bursar, child.id)).json();
 
       expect(body.payments[1]).toMatchObject({ unallocatedCents: 1_500_000, allocations: [] });
+    });
+
+    it("names the term of a payment put to a bill raised while it is being read", async () => {
+      const { school, bursar, child, split } = await withHistory("alpha");
+
+      let reading!: Promise<Response>;
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`LOCK TABLE allocations IN ACCESS EXCLUSIVE MODE`);
+        const pid = await backendPid(tx);
+        reading = account("alpha", bursar, child.id) as Promise<Response>;
+        expect(await waitForBlockedBackend(pid)).toBe(true);
+
+        const [third] = await tx.insert(invoices).values({
+          schoolId: school.id,
+          studentId: child.id,
+          termId: school.terms[2].id,
+          totalCents: 500_000,
+          issuedOn: "2026-09-01",
+        }).returning();
+        await tx.insert(allocations).values({
+          schoolId: school.id,
+          studentId: child.id,
+          paymentId: split.id,
+          invoiceId: third.id,
+          amountCents: 500_000,
+        });
+      });
+
+      const body = await (await reading).json();
+      expect(body.payments[1].allocations).toMatchObject([
+        { termNumber: 1, year: 2026 },
+        { termNumber: 3, year: 2026 },
+      ]);
     });
 
     it("gives the people who get the bills, main contact first", async () => {

@@ -515,7 +515,10 @@ export const requeue: TenantRouteHandler<RequeueRoute> = async (c) => {
   const [transaction] = await db
     .select({ status: mpesaTransactions.status })
     .from(mpesaTransactions)
-    .where(eq(mpesaTransactions.id, id));
+    .where(eq(mpesaTransactions.id, id))
+    // Two people can press this at once, and the first one's payment can be
+    // matched before the second write lands. That would call it waiting again.
+    .for("update");
 
   if (!transaction) {
     return c.json(

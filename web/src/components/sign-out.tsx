@@ -2,7 +2,7 @@
 
 import { useMutation } from "@tanstack/react-query";
 
-import { said } from "@/lib/api/answer";
+import { NoAnswer, said } from "@/lib/api/answer";
 import { signOut } from "@/lib/api/auth";
 
 import { Button } from "./ui";
@@ -24,7 +24,13 @@ export function SignOut({ onCover = false }: { onCover?: boolean }) {
       >
         Sign out
       </Button>
-      {leave.error && <p role="alert" className="font-semibold">{`You are still signed in. ${said(leave.error)}`}</p>}
+      {leave.error && (
+        <p role="alert" className="font-semibold">
+          {leave.error instanceof NoAnswer
+            ? "There was no answer, so you may still be signed in. Press again before you leave this computer."
+            : `You are still signed in. ${said(leave.error)}`}
+        </p>
+      )}
     </>
   );
 }

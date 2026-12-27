@@ -1,9 +1,9 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery } from "@tanstack/react-query";
 import { useParams } from "next/navigation";
 
-import { PageTitle, Stale, TD, TextLink, TH, Waiting } from "@/components/ui";
+import { Button, PageTitle, Stale, TD, TextLink, TH, Waiting } from "@/components/ui";
 import { answer } from "@/lib/api/answer";
 import { api } from "@/lib/api/client";
 import { counted } from "@/lib/counted";
@@ -15,10 +15,12 @@ import { TEXT_STATUS } from "@/lib/reminders";
 /** What became of one batch of texts. It keeps itself up to date until they have all gone. */
 export default function Batch() {
   const { batchId } = useParams<{ batchId: string }>();
-  const batch = useQuery({
+  const batch = useInfiniteQuery({
     queryKey: ["texts", batchId],
-    queryFn: () => answer(api.GET("/sms", { params: { query: { batchId, limit: 200 } } })),
-    refetchInterval: ({ state }) => state.data && onTheirWay(state.data.byStatus) > 0 ? 3_000 : false,
+    queryFn: ({ pageParam }) => answer(api.GET("/sms", { params: { query: { batchId, limit: AT_ONCE, offset: pageParam } } })),
+    initialPageParam: 0,
+    getNextPageParam: ({ total }, pages) => pages.length * AT_ONCE < total ? pages.length * AT_ONCE : undefined,
+    refetchInterval: ({ state }) => state.data && onTheirWay(state.data.pages.at(-1)!.byStatus) > 0 ? 3_000 : false,
   });
 
   if (!batch.data) {
@@ -30,9 +32,12 @@ export default function Batch() {
     );
   }
 
-  const { messages, total, totalCostCents, byStatus } = batch.data;
+  const messages = batch.data.pages.flatMap(page => page.messages);
+  // Each page counts the whole batch, and the last was the last to be asked for.
+  const { total, totalCostCents, byStatus } = batch.data.pages.at(-1)!;
   const left = onTheirWay(byStatus);
-  const lost = Object.entries(byStatus).reduce((sum, [status, n]) => sum + (BAD.has(status) ? n : 0), 0);
+  const lost = (byStatus.failed ?? 0) + (byStatus.rejected ?? 0);
+  const unknown = byStatus.unknown ?? 0;
 
   return (
     <>
@@ -46,7 +51,7 @@ export default function Batch() {
               ? `${counted(left, "text", "texts")} still to go`
               : lost === total
                 ? "None of these texts was sent"
-                : `${total - lost} of ${counted(total, "text", "texts")} sent`}
+                : `${total - lost - unknown} of ${counted(total, "text", "texts")} sent${unknown > 0 ? `, and ${unknown} may have gone` : ""}`}
         </PageTitle>
         {total > 0 && <p>{`${messages[0] ? `${atTime(messages[0].queuedAt)}. ` : ""}Cost so far: ${kes(totalCostCents)}.`}</p>}
       </div>
@@ -84,10 +89,18 @@ export default function Batch() {
           </tbody>
         </table>
       )}
-      {total > messages.length && <p>{`These are the first ${messages.length} of ${total}.`}</p>}
+      {batch.hasNextPage && (
+        <div className="flex flex-wrap items-center gap-4">
+          <p>{`These are the first ${messages.length} of ${total}.`}</p>
+          <Button look="plain" onClick={() => batch.fetchNextPage()} busy={batch.isFetchingNextPage && "Loading…"}>Show more</Button>
+        </div>
+      )}
     </>
   );
 }
+
+/** The most the API gives at once. */
+const AT_ONCE = 200;
 
 const BAD = new Set(["failed", "rejected", "unknown"]);
 

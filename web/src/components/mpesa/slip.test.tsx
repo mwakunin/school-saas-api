@@ -84,6 +84,32 @@ it("says what happened when somebody else matched it first", async () => {
   expect(screen.queryByRole("button", { name: "Match to Faith" })).toBeNull();
 });
 
+it("does not say it is unmatched when the match got no answer", async () => {
+  fakeApi({ "POST /mpesa/transactions/tx-1/allocate": "nothing" });
+  const { user } = show(<Slip transaction={paid("ADM 118", [faith])} onDone={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: "Match to Faith" }));
+  const { textContent } = await screen.findByRole("alert");
+  expect(textContent).toContain("may already be matched");
+  expect(textContent).not.toContain("it is not matched");
+});
+
+it("shows a payment that arrives while the page is open", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  let arrived = false;
+  fakeApi({ "GET /mpesa/transactions": () => ({ status: 200, body: {
+    transactions: arrived ? [paid("ADM 118", [faith])] : [],
+    total: arrived ? 1 : 0,
+    unmatchedCount: arrived ? 1 : 0,
+    unmatchedCents: arrived ? 480_000 : 0,
+  } }) });
+  show(<Mpesa />);
+  await screen.findByText(/Nothing is waiting/);
+  arrived = true;
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(await screen.findByRole("button", { name: "Match to Faith" })).toBeTruthy();
+  vi.useRealTimers();
+});
+
 it("does not say a blank account looks like none of ours", () => {
   show(<Slip transaction={paid(null)} onDone={vi.fn()} />);
   expect(screen.getByText(/They typed no account number/)).toBeTruthy();

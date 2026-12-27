@@ -71,7 +71,7 @@ describe("where to go after signing in", () => {
     expect(nextPage(null)).toBe("/");
   });
 
-  it.each(["https://evil.example/", "//evil.example/x", "/\\evil.example", "/\t/evil.example", "javascript:alert(1)", "/\\/evil.example"])("is never somewhere else: %j", (wanted) => {
+  it.each(["https://evil.example/", "//evil.example/x", "/\\evil.example", "/\t/evil.example", "javascript:alert(1)", "/\\/evil.example", "/a/..//evil.example", "/.//evil.example", "/a/..\\/evil.example"])("is never somewhere else: %j", (wanted) => {
     expect(nextPage(wanted)).toBe("/");
   });
 });
@@ -83,6 +83,7 @@ describe("what a typed account and an admission number share", () => {
   it("is the digits both end in", () => {
     expect(say("ADM 118", "2026/118")).toEqual(["ADM [118]", "2026/[118]"]);
     expect(say("2014/044", "2024/044")).toEqual(["201[4]/[044]", "202[4]/[044]"]);
+    expect(say("\u{1F4B0}118", "2026/118")).toEqual(["\u{1F4B0}[118]", "2026/[118]"]);
   });
 
   it("is nothing when one digit agrees, which is chance", () => {

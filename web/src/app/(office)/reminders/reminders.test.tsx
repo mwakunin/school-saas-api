@@ -1,7 +1,7 @@
 import { screen, waitFor } from "@testing-library/react";
 import { expect, it } from "vitest";
 
-import { fakeApi, show } from "@/test/fake-api";
+import { fakeApi, Leavable, show } from "@/test/fake-api";
 import { went } from "@/test/setup";
 
 import Reminders from "./page";
@@ -43,6 +43,32 @@ it("sends what was looked at, and nothing before", async () => {
   const sent = calls.filter(call => call.to === SEND).at(-1)!;
   expect(sent.key).toBeTruthy();
   expect(sent.body).toEqual({ ...(looked[0]!.body as object), dryRun: false });
+});
+
+it("sends the same texts again after no answer, even when the page was left", async () => {
+  let presses = 0;
+  const calls = fakeApi({
+    ...school,
+    [SEND]: ({ body }) => (body as { dryRun: boolean }).dryRun
+      ? { status: 200, body: preview }
+      : (presses += 1) === 1 ? "nothing" : { status: 200, body: { ...preview, dryRun: false, batchId: "batch-1" } },
+  });
+  const { user } = show(<Leavable><Reminders /></Leavable>);
+
+  await user.selectOptions(await screen.findByLabelText("Who to remind"), "Grade 4 Blue");
+  await user.click(screen.getByRole("button", { name: "See who would get it" }));
+  await user.click(await screen.findByRole("button", { name: "Send 2 texts" }));
+  await screen.findByText(/may or may not be on their way/);
+  await user.click(screen.getByRole("button", { name: "Go elsewhere" }));
+  await user.click(screen.getByRole("button", { name: "Come back" }));
+
+  await screen.findByText(/may or may not be on their way/);
+  expect(screen.getByLabelText<HTMLSelectElement>("Who to remind").value).toBe("blue");
+  await user.click(screen.getByRole("button", { name: "Send it again" }));
+  await waitFor(() => expect(went.push).toHaveBeenCalledWith("/reminders/batch-1"));
+  const sent = calls.filter(call => call.key);
+  expect(sent).toHaveLength(2);
+  expect(sent[1]).toEqual(sent[0]);
 });
 
 it("has to be looked at again after any change", async () => {

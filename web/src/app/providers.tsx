@@ -1,15 +1,17 @@
 "use client";
 
 import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 
 import { NoAnswer, Refusal } from "@/lib/api/answer";
 import { ME } from "@/lib/me";
+import { UNSETTLED } from "@/lib/one-act";
+import { whenAnotherTabChangesIt } from "@/lib/session";
 
-export function createQueryClient(): QueryClient {
-  /** A session that ended anywhere has ended here: ask again who this is, and the gate does the rest. */
+function createQueryClient(): QueryClient {
+  /** Their session has ended, or their role has changed: ask again who this is, and the gate does the rest. */
   const checkSession = (error: Error) => {
-    if (error instanceof Refusal && error.status === 401)
+    if (error instanceof Refusal && (error.status === 401 || error.status === 403))
       void client.invalidateQueries({ queryKey: ME });
   };
 
@@ -29,10 +31,13 @@ export function createQueryClient(): QueryClient {
       mutations: { networkMode: "always" },
     },
   });
+  client.setQueryDefaults(UNSETTLED, { gcTime: Infinity });
   return client;
 }
 
 export function Providers({ children }: { children: ReactNode }) {
   const [client] = useState(createQueryClient);
+  // Empties everything here, then asks again for what is on the page.
+  useEffect(() => whenAnotherTabChangesIt(() => void client.resetQueries()), [client]);
   return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
 }

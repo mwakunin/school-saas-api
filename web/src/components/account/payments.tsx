@@ -28,6 +28,8 @@ export function Payments({ payments, invoices, placing, onPlaced }: {
   const [chosen, setChosen] = useState<Open | null>(null);
   const open: Open | null = chosen ?? (placing ? { what: "place", id: placing } : null);
   const owed = invoices.filter(bill => bill.outstandingCents > 0);
+  /** It may be done after all, by this press or by somebody else. If so its form goes, and the payment says so. */
+  const recheck = () => client.invalidateQueries({ queryKey: MONEY });
 
   const close = () => {
     setChosen(null);
@@ -42,11 +44,13 @@ export function Payments({ payments, invoices, placing, onPlaced }: {
     mutationFn: ({ id, reason }: { id: string; reason: string }) =>
       answer(api.POST("/payments/{id}/reverse", { params: { path: { id } }, body: { reason } })),
     onSuccess: refresh,
+    onError: recheck,
   });
   const remove = useMutation({
     mutationFn: ({ id, reason }: { id: string; reason: string }) =>
       answer(api.POST("/allocations/{id}/reverse", { params: { path: { id } }, body: { reason } })),
     onSuccess: refresh,
+    onError: recheck,
   });
 
   return (
@@ -57,6 +61,10 @@ export function Payments({ payments, invoices, placing, onPlaced }: {
         {payments.map((payment) => {
           const here = open?.id === payment.id ? open : null;
           const free = payment.unallocatedCents;
+          // A payment goes to a bill once, so to put more there its part comes off first.
+          const hasPart = (bill: Bill) => payment.allocations.some(part => part.invoiceId === bill.id);
+          const partly = owed.filter(hasPart);
+          const untouched = owed.filter(bill => !hasPart(bill));
           return (
             <li key={payment.id} className="space-y-3 border-b border-rule py-4 first:border-t">
               <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
@@ -86,9 +94,12 @@ export function Payments({ payments, invoices, placing, onPlaced }: {
                     </p>
                   ))}
                   {free > 0 && <p className="text-settled">{`${kes(free)} is a credit, not put to a term`}</p>}
+                  {free > 0 && partly.length > 0 && (
+                    <p className="text-soft">{`To put more to ${partly.map(termName).join(" or ")}, take it off there first.`}</p>
+                  )}
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  {free > 0 && owed.length > 0 && (
+                  {free > 0 && untouched.length > 0 && (
                     <Button look="plain" onClick={() => setChosen({ what: "place", id: payment.id })}>Put it to a term</Button>
                   )}
                   <a
@@ -114,10 +125,10 @@ export function Payments({ payments, invoices, placing, onPlaced }: {
                 </div>
               </div>
 
-              {here?.what === "place" && free > 0 && owed.length > 0 && (
-                <PlacePayment payment={payment} bills={owed} onDone={close} />
+              {here?.what === "place" && free > 0 && untouched.length > 0 && (
+                <PlacePayment payment={payment} bills={untouched} onDone={close} />
               )}
-              {here?.what === "reverse" && (
+              {here?.what === "reverse" && !payment.reversedAt && (
                 <ReasonForm
                   title={`Reverse this ${kes(payment.amountCents)}`}
                   explain={payment.method === "mpesa"
@@ -133,7 +144,7 @@ export function Payments({ payments, invoices, placing, onPlaced }: {
                   onCancel={close}
                 />
               )}
-              {here?.what === "remove" && (
+              {here?.what === "remove" && payment.allocations.some(part => part.id === here.allocationId) && (
                 <ReasonForm
                   title="Take this off the term"
                   explain="The payment stands, and this part of it becomes a credit you can put to another term."

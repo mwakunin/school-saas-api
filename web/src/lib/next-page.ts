@@ -9,7 +9,8 @@ export function nextPage(wanted: string | null): string {
   const here = "http://here";
   try {
     const url = new URL(wanted, here);
-    return url.origin === here ? `${url.pathname}${url.search}` : "/";
+    // "/a/..//evil.example" is ours until its dots are worked out, and then names another site.
+    return url.origin === here && !url.pathname.startsWith("//") ? `${url.pathname}${url.search}` : "/";
   }
   catch {
     return "/";
