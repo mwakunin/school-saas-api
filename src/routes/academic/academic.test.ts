@@ -203,6 +203,33 @@ describe("academic spine", () => {
       expect(rows.filter(t => t.isCurrent).map(t => t.number)).toEqual([2]);
     });
 
+    it("takes the year along when the school moves to a term of another one", async () => {
+      const alpha = await makeSchool({ subdomain: "alpha", year: 2026 });
+      const beta = await makeSchool({ subdomain: "beta", year: 2026 });
+      const headers = jsonHeaders("alpha", await signInAt(alpha.id, "admin"));
+      const current = async () => (await db.select().from(academicYears).where(and(eq(academicYears.schoolId, alpha.id), eq(academicYears.isCurrent, true)))).map(y => y.year);
+      const move = (id: string, body: object) => app.request(`/terms/${id}`, { method: "PATCH", headers, body: JSON.stringify(body) });
+      const add = async (academicYearId: string, number: number, isCurrent: boolean) => {
+        const res = await app.request("/terms", { method: "POST", headers, body: JSON.stringify({ academicYearId, number, startsOn: `2027-0${number}-04`, endsOn: `2027-0${number}-28`, isCurrent }) });
+        expect(res.status).toBe(201);
+        return await res.json() as { id: string };
+      };
+
+      const next = await (await app.request("/academic-years", { method: "POST", headers, body: JSON.stringify({ year: 2027 }) })).json() as { id: string };
+      const first = await add(next.id, 1, false);
+      expect((await move(first.id, { endsOn: "2027-01-29" })).status).toBe(200);
+      expect((await move(beta.terms[0].id, { isCurrent: true })).status).toBe(404);
+      expect(await current()).toEqual([2026]);
+
+      expect((await move(first.id, { isCurrent: true })).status).toBe(200);
+      expect(await current()).toEqual([2027]);
+      expect((await move(alpha.terms[2].id, { isCurrent: true })).status).toBe(200);
+      expect(await current()).toEqual([2026]);
+
+      await add(next.id, 2, true);
+      expect(await current()).toEqual([2027]);
+    });
+
     it("403s a teacher trying to move a term", async () => {
       const alpha = await makeSchool({ subdomain: "alpha" });
       const teacher = await signInAt(alpha.id, "teacher");

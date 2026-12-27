@@ -121,24 +121,30 @@ export const createAcademicYear: TenantRouteHandler<CreateAcademicYearRoute> = a
   }
 };
 
+/**
+ * Makes a year the current one, and every other year not. Undefined for a year
+ * this school does not have.
+ */
+async function makeYearCurrent(tx: Pick<AppDb, "update">, id: string) {
+  await tx
+    .update(academicYears)
+    .set({ isCurrent: false })
+    .where(and(eq(academicYears.isCurrent, true), ne(academicYears.id, id)));
+
+  const [row] = await tx
+    .update(academicYears)
+    .set({ isCurrent: true })
+    .where(eq(academicYears.id, id))
+    .returning();
+
+  return row;
+}
+
 export const updateAcademicYear: TenantRouteHandler<UpdateAcademicYearRoute> = async (c) => {
   const { id } = c.req.valid("param");
 
   try {
-    const updated = await c.var.db.transaction(async (tx) => {
-      await tx
-        .update(academicYears)
-        .set({ isCurrent: false })
-        .where(and(eq(academicYears.isCurrent, true), ne(academicYears.id, id)));
-
-      const [row] = await tx
-        .update(academicYears)
-        .set({ isCurrent: true })
-        .where(eq(academicYears.id, id))
-        .returning();
-
-      return row;
-    });
+    const updated = await c.var.db.transaction(tx => makeYearCurrent(tx, id));
 
     // The 404 undoes the first update with it: an error status rolls the
     // request back, so a wrong id cannot leave the school with no year.
@@ -237,6 +243,9 @@ export const createTerm: TenantRouteHandler<CreateTermRoute> = async (c) => {
         })
         .returning();
 
+      if (body.isCurrent)
+        await makeYearCurrent(tx, body.academicYearId);
+
       return row;
     });
 
@@ -277,6 +286,11 @@ export const updateTerm: TenantRouteHandler<UpdateTermRoute> = async (c) => {
         .set(body)
         .where(eq(terms.id, id))
         .returning();
+
+      // The year goes with its term. Moved one after the other, a lost answer
+      // between the two would leave one year's classes beside another's bills.
+      if (row && body.isCurrent)
+        await makeYearCurrent(tx, row.academicYearId);
 
       return row;
     });

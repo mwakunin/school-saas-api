@@ -176,7 +176,8 @@ export const createTerm = createRoute({
   description:
     "Onboarding seeds three terms for a school's first year and none after it, "
     + "so this is how the second year onwards gets a calendar. Marking a term "
-    + "current clears the flag on the others, exactly as PATCH does.",
+    + "current clears the flag on the others and makes its year the current "
+    + "one, exactly as PATCH does.",
   middleware: [adminOnly],
   request: { body: jsonContentRequired(createTermSchema, "The term") },
   responses: {
@@ -201,7 +202,8 @@ export const updateTerm = createRoute({
   description:
     "The seeded boundaries are approximate — the Ministry publishes exact "
     + "dates each year and schools adjust them locally. Marking a term current "
-    + "clears the flag on the others, so exactly one can hold it.",
+    + "clears the flag on the others, so exactly one can hold it, and makes its "
+    + "year the current one.",
   middleware: [adminOnly],
   request: {
     params: IdUUIDParamsSchema,
