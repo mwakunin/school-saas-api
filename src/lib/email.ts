@@ -23,6 +23,11 @@ export interface EmailMessage {
   to: string;
   subject: string;
   body: string;
+  /**
+   * The same for every attempt at one email. Resend then delivers it once,
+   * though its answer to the first attempt never came.
+   */
+  idempotencyKey?: string;
 }
 
 /** Test seam: mail captured instead of sent when NODE_ENV=test. */
@@ -57,7 +62,7 @@ export async function sendEmail(input: EmailMessage): Promise<void> {
     to: input.to,
     subject: input.subject,
     text: input.body,
-  });
+  }, { idempotencyKey: input.idempotencyKey });
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {

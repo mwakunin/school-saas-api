@@ -65,9 +65,9 @@ export async function countPhoneCode(phone: string): Promise<void> {
       );
     }
 
-    // Unlike the request limits, this one does not let everybody through when
-    // Redis is down: nothing else bounds the bill or the guesses. Signing in
-    // by email still works.
+    // Unlike the request limits, this one is not counted in memory when Redis
+    // is down: it is what bounds the bill and the guesses, so it has to hold
+    // across every instance. Signing in by email still works.
     logger.error({ error: errorLine(err) }, "Cannot count sign-in codes; refusing to send any");
     throw new APIError("SERVICE_UNAVAILABLE", {
       code: "CODES_UNAVAILABLE",

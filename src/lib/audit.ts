@@ -1,3 +1,5 @@
+import { sql } from "drizzle-orm";
+
 import type { AppDb } from "@/db";
 import type { AuditAction } from "@/db/schema";
 
@@ -48,5 +50,8 @@ export async function recordAudit(
     entityId: entry.entityId ?? null,
     summary: entry.summary,
     detail: entry.detail ?? null,
+    // The column's default is when the request began. A request can wait for
+    // another's change and then make its own, which would list the two backwards.
+    at: sql`clock_timestamp()`,
   });
 }

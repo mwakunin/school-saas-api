@@ -936,9 +936,10 @@ export const linkGuardianAccount: TenantRouteHandler<LinkGuardianAccountRoute> =
   const db = c.var.db;
 
   const [guardian] = await db
-    .select({ id: guardians.id, name: guardians.name, userId: guardians.userId })
+    .select()
     .from(guardians)
-    .where(eq(guardians.id, id));
+    .where(eq(guardians.id, id))
+    .for("update");
 
   if (!guardian) {
     return c.json(
@@ -948,7 +949,7 @@ export const linkGuardianAccount: TenantRouteHandler<LinkGuardianAccountRoute> =
   }
 
   const [person] = await db
-    .select({ id: user.id, email: user.email })
+    .select({ id: user.id, email: user.email, phoneNumber: user.phoneNumber })
     .from(user)
     .where(eq(user.email, email));
 
@@ -966,6 +967,24 @@ export const linkGuardianAccount: TenantRouteHandler<LinkGuardianAccountRoute> =
         },
       },
       HttpStatusCodes.UNPROCESSABLE_ENTITY,
+    );
+  }
+
+  // The same rule as `POST /portal/claim`, which sends people here.
+  if (
+    person.phoneNumber
+    && guardian.userId !== person.id
+    && ![guardian.phone, guardian.altPhone].includes(person.phoneNumber)
+  ) {
+    return c.json(
+      {
+        message:
+          "That account can also be opened with a phone number that is not on "
+          + "this record, so whoever has the number would see the children. If "
+          + "it is the parent's, add it to the record first. If not, ask them "
+          + "to put their own number on the account.",
+      },
+      HttpStatusCodes.CONFLICT,
     );
   }
 
@@ -1031,6 +1050,7 @@ export const linkGuardianAccount: TenantRouteHandler<LinkGuardianAccountRoute> =
 
 export const unlinkGuardianAccount: TenantRouteHandler<UnlinkGuardianAccountRoute> = async (c) => {
   const { id } = c.req.valid("param");
+  const { userId } = c.req.valid("json");
   const db = c.var.db;
 
   const [before] = await db
@@ -1048,6 +1068,15 @@ export const unlinkGuardianAccount: TenantRouteHandler<UnlinkGuardianAccountRout
 
   if (!before.userId)
     return c.json(before, HttpStatusCodes.OK);
+
+  // A repeat of an earlier request, or a page left open: this is not the
+  // account it was about.
+  if (before.userId !== userId) {
+    return c.json(
+      { message: "This guardian is linked to a different account now. Look at the record again before unlinking it." },
+      HttpStatusCodes.CONFLICT,
+    );
+  }
 
   const [unlinked] = await db
     .update(guardians)

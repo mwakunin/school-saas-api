@@ -18,7 +18,7 @@ const SEPARATORS = [",", ";", "\t"];
  *
  * RFC 4180, with two allowances for what Excel really produces: a mark at the
  * start of the file, and semicolons or tabs in place of commas, whichever the
- * first line uses most. Blank rows are dropped, but the others keep the number
+ * headings use most. Blank rows are dropped, but the others keep the number
  * they have in the sheet, so a problem names the row to correct.
  */
 export function parseCsv(text: string): CsvRecord[] {
@@ -86,7 +86,8 @@ export function parseCsv(text: string): CsvRecord[] {
 }
 
 function separatorOf(source: string): string {
-  const firstLine = source.split(/[\r\n]/, 1)[0];
-  const count = (separator: string) => firstLine.split(separator).length;
+  // From the first thing written: a sheet may start with blank rows.
+  const headings = /\S.*/.exec(source)?.[0] ?? "";
+  const count = (separator: string) => headings.split(separator).length;
   return SEPARATORS.reduce((best, s) => count(s) > count(best) ? s : best);
 }

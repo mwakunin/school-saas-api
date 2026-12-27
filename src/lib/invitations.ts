@@ -98,7 +98,7 @@ type InvitationRow = Pick<typeof invitations.$inferSelect, keyof typeof invitati
 /** An invitation as a screen shows it. */
 export interface InvitationView extends Omit<InvitationRow, "status"> {
   status: InvitationRow["status"] | "expired";
-  /** Whether the email went. `failed` means nobody has been told. */
+  /** The latest email. `failed`: it is not known to have gone, though an earlier one may have. */
   emailStatus: "queued" | "sent" | "failed";
 }
 
@@ -301,6 +301,8 @@ export async function sendInvitation(job: { schoolId: string; subjectId: string 
       + `Open this link to accept:\n\n${link}\n\n`
       + `The link works until ${lastDay.format(found.expiresAt)}. Do not pass it on: it gives whoever opens it your access.\n\n`
       + "If you were not expecting this, you can ignore it.",
+    // Asking for it again moves the expiry, so that is a new email.
+    idempotencyKey: `invitation/${job.subjectId}/${found.expiresAt.getTime()}`,
   });
   return "done";
 }
