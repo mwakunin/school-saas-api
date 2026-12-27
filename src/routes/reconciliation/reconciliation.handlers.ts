@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, ilike, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
@@ -145,7 +145,10 @@ export const listTransactions: TenantRouteHandler<ListTransactionsRoute> = async
     .from(mpesaTransactions)
     .where(where)
     // Oldest first: a parent waiting on a receipt has been waiting longest.
-    .orderBy(asc(mpesaTransactions.transactedAt))
+    // Dealt with, the last one is the one somebody is asking about.
+    .orderBy(query.status && query.status !== "unmatched"
+      ? desc(mpesaTransactions.transactedAt)
+      : asc(mpesaTransactions.transactedAt))
     .limit(query.limit)
     .offset(query.offset);
 
@@ -173,6 +176,26 @@ export const listTransactions: TenantRouteHandler<ListTransactionsRoute> = async
   // exactly this much is almost always the one the parent was paying for.
   const balances = await balancesFor(db, everyCandidate);
 
+  const matched = rows.filter(row => row.status === "allocated").map(row => row.id);
+  const accounts = matched.length === 0
+    ? []
+    : await db
+        .select({
+          transactionId: payments.mpesaTransactionId,
+          studentId: students.id,
+          admissionNumber: students.admissionNumber,
+          givenName: students.givenName,
+          familyName: students.familyName,
+        })
+        .from(payments)
+        .innerJoin(students, eq(payments.studentId, students.id))
+        .where(and(inArray(payments.mpesaTransactionId, matched), isNull(payments.reversedAt)));
+  const accountOf = new Map(accounts.map(a => [a.transactionId, {
+    studentId: a.studentId,
+    admissionNumber: a.admissionNumber,
+    name: `${a.givenName} ${a.familyName}`,
+  }]));
+
   const transactions = rows.map((row) => {
     const { rawPayload: _envelope, ...rest } = row;
 
@@ -184,6 +207,7 @@ export const listTransactions: TenantRouteHandler<ListTransactionsRoute> = async
         name: `${s.givenName} ${s.familyName}`,
         balanceCents: balances.get(s.id)?.balanceCents ?? 0,
       })),
+      matchedTo: accountOf.get(row.id) ?? null,
     };
   });
 
@@ -491,7 +515,10 @@ export const requeue: TenantRouteHandler<RequeueRoute> = async (c) => {
   const [transaction] = await db
     .select({ status: mpesaTransactions.status })
     .from(mpesaTransactions)
-    .where(eq(mpesaTransactions.id, id));
+    .where(eq(mpesaTransactions.id, id))
+    // Two people can press this at once, and the first one's payment can be
+    // matched before the second write lands. That would call it waiting again.
+    .for("update");
 
   if (!transaction) {
     return c.json(

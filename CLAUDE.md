@@ -34,7 +34,7 @@ Sold to many schools. Each school is a tenant.
 | Backend | Hono + `@hono/zod-openapi` |
 | ORM | Drizzle (postgres) |
 | Database | Neon (serverless Postgres) |
-| Frontend | Next.js |
+| Frontend | Next.js, in a repository of its own: [`school-saas-web`](https://github.com/mwakunin/school-saas-web) |
 | Auth | Better Auth |
 | Email | Resend |
 | SMS | Africa's Talking |
@@ -657,7 +657,7 @@ Worth knowing when adding a route: every tenant router mounts at `/` and registe
 3. ~~Students, guardians, enrollment (§5.3).~~ **Done.**
 4. ~~Fees: structures → invoice generation for one term (§5.7).~~ **Done.**
 5. ~~C2B webhook, matcher and reconciliation queue (§5.8).~~ **Done.** — but **`registerC2bUrls` has never been run against Daraja's sandbox.** It is written and wired; exercising it needs real credentials and a publicly reachable tunnel, and until that happens no school's callbacks are actually registered with Safaricom. Everything downstream of a delivered confirmation is tested.
-6. Bursar dashboard: outstanding balances per class. — **API done** (`GET /balances/by-class`). The dashboard *screen* is the first piece of the Next app, which has not started.
+6. ~~Bursar dashboard: outstanding balances per class.~~ **Done**, in `school-saas-web`, with the rest of the bursar's day: a pupil's account, recording and placing payments, the M-Pesa queue, reminders, and loading the register. There are no screens yet for fee structures and raising invoices, or for teachers, parents and the superadmin.
 7. **Put it in front of one real school before writing anything else.**
 8. ~~Curriculum seed + assessment + report cards (§5.4–5.6).~~ **Done.** — the learning areas are real; the strands are marked `(placeholder)` rather than transcribed from KICD's published designs. Replacing them is a data change and nothing else.
 
@@ -725,6 +725,8 @@ The seed prints a **running order** alongside the data it describes — which re
 - **Marks entry decides whether teachers like the product.** Thirty students × six sub-strands through a web form is miserable. Grid with keyboard navigation, offline tolerance, and spreadsheet paste/import. Most schools already keep marks in Excel.
 - **Guardians are on phones, on patchy data.** Parent portal must be light and SMS must carry the important things.
 - **Rehearse presentations offline-capable.** Live SaaS over Kenyan school wifi has ruined better products.
+
+The screens and what they hold to are in [`school-saas-web`](https://github.com/mwakunin/school-saas-web). Its types are made from this API's `/doc`, and nothing checks the two repositories against each other: after a route changes, run `pnpm codegen` there.
 
 ---
 

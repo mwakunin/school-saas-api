@@ -365,6 +365,42 @@ describe("reconciliation", () => {
       expect(suggested.map((s: { studentId: string }) => s.studentId)).toContain(wanjiku.id);
     });
 
+    it("says whose account a matched payment went to, newest first", async () => {
+      const { bursar, wanjiku, otieno, confirm } = await seed("alpha");
+      await confirm({ TransID: "OLDER00001", TransTime: "20260110090000", BillRefNumber: "2026/118" });
+      await confirm({ TransID: "NEWER00002", TransTime: "20260120090000", BillRefNumber: "2026/205" });
+      await post("/mpesa/transactions/match", {}, jsonHeaders("alpha", bursar));
+
+      const body = await (await app.request("/mpesa/transactions?status=allocated", {
+        headers: tenantHeaders("alpha", bursar),
+      })).json();
+
+      expect(body.transactions).toMatchObject([
+        {
+          transactionId: "NEWER00002",
+          matchedTo: { studentId: otieno.id, admissionNumber: "2026/205", name: "Otieno Njoroge" },
+        },
+        {
+          transactionId: "OLDER00001",
+          matchedTo: { studentId: wanjiku.id, admissionNumber: "2026/118", name: "Wanjiku Njoroge" },
+        },
+      ]);
+    });
+
+    it("forgets who a payment was matched to once that is reversed", async () => {
+      const { bursar, wanjiku, confirm } = await seed("alpha");
+      await confirm({ BillRefNumber: "2026/118" });
+      await post("/mpesa/transactions/match", {}, jsonHeaders("alpha", bursar));
+      const [payment] = await db.select().from(payments).where(eq(payments.studentId, wanjiku.id));
+      await post(`/payments/${payment.id}/reverse`, { reason: "Wrong child" }, jsonHeaders("alpha", bursar));
+
+      const body = await (await app.request("/mpesa/transactions", {
+        headers: tenantHeaders("alpha", bursar),
+      })).json();
+
+      expect(body.transactions).toMatchObject([{ status: "unmatched", matchedTo: null }]);
+    });
+
     it("withholds Safaricom's raw envelope from the list", async () => {
       const { bursar, confirm } = await seed("alpha");
       await confirm();
@@ -839,6 +875,26 @@ describe("reconciliation", () => {
       expect((await requeued.json()).status).toBe("unmatched");
 
       expect(await db.select().from(mpesaTransactions)).toHaveLength(1);
+    });
+
+    it("does not put back one that was put back and matched a moment earlier", async () => {
+      const { bursar, confirm } = await seed("alpha");
+      await confirm({ BillRefNumber: "RENT" });
+      const [row] = await db.select().from(mpesaTransactions);
+      await db.update(mpesaTransactions).set({ status: "rejected", statusReason: "rent" }).where(eq(mpesaTransactions.id, row.id));
+
+      let second!: Promise<Response>;
+      await db.transaction(async (tx) => {
+        // Somebody else puts it back and matches it.
+        await tx.update(mpesaTransactions).set({ status: "allocated", statusReason: null }).where(eq(mpesaTransactions.id, row.id));
+        const pid = await backendPid(tx);
+        second = post(`/mpesa/transactions/${row.id}/requeue`, {}, jsonHeaders("alpha", bursar)) as Promise<Response>;
+        expect(await waitForBlockedBackend(pid)).toBe(true);
+      });
+
+      expect((await second).status).toBe(409);
+      const [after] = await db.select().from(mpesaTransactions);
+      expect(after.status).toBe("allocated");
     });
 
     it("refuses to set aside money that is already allocated", async () => {

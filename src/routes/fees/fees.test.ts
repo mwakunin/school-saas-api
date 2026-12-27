@@ -5,14 +5,19 @@ import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
 import db from "@/db";
-import { invoiceLines, invoices, payments } from "@/db/schema";
+import { allocations, guardians, invoiceLines, invoices, payments, studentGuardians, students } from "@/db/schema";
 import {
+  backendPid,
+  makeAllocation,
+  makeInvoice,
+  makePayment,
   makeSchool,
   makeStream,
   makeStudent,
   resetDb,
   signInAt,
   tenantHeaders,
+  waitForBlockedBackend,
 } from "@/test/helpers";
 
 /**
@@ -1085,6 +1090,214 @@ describe("fees", () => {
       }, jsonHeaders("alpha", bursar));
 
       expect(res.status).toBe(422);
+    });
+  });
+
+  describe("a pupil's account", () => {
+    /** One child billed for two terms, who has paid in three ways. */
+    async function withHistory(subdomain: string) {
+      const { school, bursar, kids, blue } = await seed(subdomain);
+      const [child, sibling] = kids;
+
+      const first = await makeInvoice(school, child, { totalCents: 1_800_000, termIndex: 0 });
+      const second = await makeInvoice(school, child, { totalCents: 2_000_000, termIndex: 1 });
+
+      // Part of this one is on a term, and the rest is a credit.
+      const split = await makePayment(school, child, {
+        amountCents: 1_500_000,
+        receivedAt: new Date("2026-02-01T08:00:00Z"),
+      });
+      await makeAllocation(school, split, first, { amountCents: 1_000_000 });
+
+      const bounced = await makePayment(school, child, {
+        amountCents: 700_000,
+        method: "cheque",
+        receivedAt: new Date("2026-03-01T08:00:00Z"),
+      });
+      await makeAllocation(school, bounced, second);
+      await db
+        .update(payments)
+        .set({ reversedAt: new Date(), reversalReason: "Cheque bounced" })
+        .where(eq(payments.id, bounced.id));
+
+      // Another child's money, which must appear nowhere below.
+      await makeInvoice(school, sibling, { totalCents: 900_000 });
+      await makePayment(school, sibling, { amountCents: 100_000 });
+
+      return { school, bursar, child, blue, first, second, split, bounced };
+    }
+
+    function account(subdomain: string, who: TestUser, studentId: string) {
+      return app.request(`/students/${studentId}/account`, { headers: tenantHeaders(subdomain, who) });
+    }
+
+    it("adds up to what the balance list says", async () => {
+      const { bursar, child } = await withHistory("alpha");
+
+      const body = await (await account("alpha", bursar, child.id)).json();
+      const list = await (await app.request("/balances", {
+        headers: tenantHeaders("alpha", bursar),
+      })).json();
+
+      expect(body).toMatchObject({
+        billedCents: 3_800_000,
+        // The bounced cheque was not paid.
+        paidCents: 1_500_000,
+        balanceCents: 2_300_000,
+      });
+      expect(body.balanceCents).toBe(
+        list.balances.find((b: { studentId: string }) => b.studentId === child.id).balanceCents,
+      );
+    });
+
+    it("says who they are and which class they are in", async () => {
+      const { bursar, child } = await withHistory("alpha");
+
+      const { student } = await (await account("alpha", bursar, child.id)).json();
+
+      expect(student).toEqual({
+        id: child.id,
+        admissionNumber: "2026/001",
+        name: "Wanjiku Njoroge",
+        status: "active",
+        gradeLevelName: "Grade 4",
+        streamName: "Blue",
+      });
+    });
+
+    it("lists bills in term order, with what is left on each", async () => {
+      const { bursar, child, first, second } = await withHistory("alpha");
+
+      const body = await (await account("alpha", bursar, child.id)).json();
+
+      expect(body.invoices).toMatchObject([
+        { id: first.id, year: 2026, termNumber: 1, totalCents: 1_800_000, paidCents: 1_000_000, outstandingCents: 800_000 },
+        { id: second.id, year: 2026, termNumber: 2, totalCents: 2_000_000, paidCents: 0, outstandingCents: 2_000_000 },
+      ]);
+      expect(body.invoices[0].lines).toMatchObject([{ description: "Tuition", amountCents: 1_800_000 }]);
+    });
+
+    it("says how much of each payment has not been put to a term", async () => {
+      const { bursar, child, first, split, bounced } = await withHistory("alpha");
+
+      const body = await (await account("alpha", bursar, child.id)).json();
+
+      // Newest first. A reversed payment has nothing left to put anywhere.
+      expect(body.payments).toMatchObject([
+        { id: bounced.id, reversalReason: "Cheque bounced", unallocatedCents: 0, allocations: [] },
+        {
+          id: split.id,
+          reversedAt: null,
+          unallocatedCents: 500_000,
+          allocations: [{ invoiceId: first.id, year: 2026, termNumber: 1, amountCents: 1_000_000 }],
+        },
+      ]);
+    });
+
+    it("counts a reversed allocation as money free to use again", async () => {
+      const { bursar, child, split } = await withHistory("alpha");
+      await db
+        .update(allocations)
+        .set({ reversedAt: new Date(), reversalReason: "Wrong term" })
+        .where(eq(allocations.paymentId, split.id));
+
+      const body = await (await account("alpha", bursar, child.id)).json();
+
+      expect(body.payments[1]).toMatchObject({ unallocatedCents: 1_500_000, allocations: [] });
+    });
+
+    it("names the term of a payment put to a bill raised while it is being read", async () => {
+      const { school, bursar, child, split } = await withHistory("alpha");
+
+      let reading!: Promise<Response>;
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`LOCK TABLE allocations IN ACCESS EXCLUSIVE MODE`);
+        const pid = await backendPid(tx);
+        reading = account("alpha", bursar, child.id) as Promise<Response>;
+        expect(await waitForBlockedBackend(pid)).toBe(true);
+
+        const [third] = await tx.insert(invoices).values({
+          schoolId: school.id,
+          studentId: child.id,
+          termId: school.terms[2].id,
+          totalCents: 500_000,
+          issuedOn: "2026-09-01",
+        }).returning();
+        await tx.insert(allocations).values({
+          schoolId: school.id,
+          studentId: child.id,
+          paymentId: split.id,
+          invoiceId: third.id,
+          amountCents: 500_000,
+        });
+      });
+
+      const body = await (await reading).json();
+      expect(body.payments[1].allocations).toMatchObject([
+        { termNumber: 1, year: 2026 },
+        { termNumber: 3, year: 2026 },
+      ]);
+    });
+
+    it("gives the people who get the bills, main contact first", async () => {
+      const { school, bursar, child } = await withHistory("alpha");
+      for (const person of [
+        { name: "Uncle Peter", phone: "+254700000001", relationship: "uncle", receivesInvoices: true, isPrimary: false },
+        { name: "Mary Njoroge", phone: "+254700000002", relationship: "mother", receivesInvoices: true, isPrimary: true },
+        { name: "Aunt Jane", phone: "+254700000003", relationship: "aunt", receivesInvoices: false, isPrimary: false },
+      ]) {
+        const [guardian] = await db
+          .insert(guardians)
+          .values({ schoolId: school.id, name: person.name, phone: person.phone })
+          .returning();
+        await db.insert(studentGuardians).values({
+          schoolId: school.id,
+          studentId: child.id,
+          guardianId: guardian.id,
+          relationship: person.relationship,
+          receivesInvoices: person.receivesInvoices,
+          isPrimary: person.isPrimary,
+        });
+      }
+
+      const body = await (await account("alpha", bursar, child.id)).json();
+
+      expect(body.contacts).toEqual([
+        { name: "Mary Njoroge", relationship: "mother", phone: "+254700000002" },
+        { name: "Uncle Peter", relationship: "uncle", phone: "+254700000001" },
+      ]);
+    });
+
+    it("shows a child with nothing on it, and one who has left", async () => {
+      const { school, bursar } = await seed("alpha");
+      const left = await makeStudent(school, "2025/009", { givenName: "Achieng" });
+      await db
+        .update(students)
+        .set({ status: "transferred_out", exitedOn: "2026-02-01" })
+        .where(eq(students.id, left.id));
+
+      const res = await account("alpha", bursar, left.id);
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        student: { status: "transferred_out", gradeLevelName: null, streamName: null },
+        balanceCents: 0,
+        invoices: [],
+        payments: [],
+        contacts: [],
+      });
+    });
+
+    it("is the office's, and only at their own school", async () => {
+      const { school, child } = await withHistory("alpha");
+      const teacher = await signInAt(school.id, "teacher");
+      const parent = await signInAt(school.id, "guardian");
+      const beta = await makeSchool({ subdomain: "beta" });
+      const stranger = await signInAt(beta.id, "bursar");
+
+      expect((await account("alpha", teacher, child.id)).status).toBe(403);
+      expect((await account("alpha", parent, child.id)).status).toBe(403);
+      expect((await account("beta", stranger, child.id)).status).toBe(404);
     });
   });
 });

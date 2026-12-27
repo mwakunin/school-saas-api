@@ -26,6 +26,7 @@ router
   .openapi(routes.listPayments, handlers.listPayments)
   .openapi(routes.getReceipt, handlers.getReceipt)
   .openapi(routes.reversePayment, handlers.reversePayment)
+  .openapi(routes.studentAccount, handlers.studentAccount)
   // Before /balances, so "by-class" is not parsed as a query on the list.
   .openapi(routes.listClassBalances, handlers.listClassBalances)
   .openapi(routes.listBalances, handlers.listBalances);

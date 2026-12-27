@@ -267,9 +267,10 @@ export const feeReminders: TenantRouteHandler<FeeRemindersRoute> = async (c) => 
   // missing row means something went wrong.
   const owed = await balancesFor(db, children.map(s => s.studentId));
 
+  // Plain keyboard characters only: a dash or a curly quote triples the bill.
   const template = body.message
     ?? "Dear parent, the fee balance for {name} is KES {amount}. Pay via M-Pesa "
-    + "using account number {ref}. Thank you — {school}.";
+    + "using account number {ref}. Thank you, {school}.";
 
   const messages: Array<{ recipient: Recipient; body: string }> = [];
   const skipped: Array<{ admissionNumber: string; reason: SkipReason }> = [];
@@ -412,7 +413,8 @@ export const listSms: TenantRouteHandler<ListSmsRoute> = async (c) => {
     .select()
     .from(smsMessages)
     .where(where)
-    .orderBy(desc(smsMessages.queuedAt))
+    // A batch is queued all at once, so the time alone would let pages overlap.
+    .orderBy(desc(smsMessages.queuedAt), asc(smsMessages.id))
     .limit(query.limit)
     .offset(query.offset);
 
