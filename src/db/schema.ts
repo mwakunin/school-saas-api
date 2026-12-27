@@ -1315,11 +1315,14 @@ export const termResults = pgTable("term_results", {
 /**
  * The printed thing, frozen (CLAUDE.md §3 rule 7).
  *
- * `snapshot` holds the computed content as it stood at finalisation, so
- * regenerating a 2026 report card in 2028 produces the same document — after
- * the fee structure changed, after a mark was corrected, after the class was
- * renamed. Anything read back for printing comes from the snapshot, never from
- * a fresh computation.
+ * `snapshot` holds the computed content as it stood when the card was last
+ * made, so regenerating a 2026 report card in 2028 produces the same document
+ * — after the fee structure changed, after a mark was corrected, after the
+ * class was renamed. Anything read back for printing comes from the snapshot,
+ * never from a fresh computation.
+ *
+ * It can be made again until it is released, and never after: a trigger
+ * refuses that.
  */
 export const reportCards = pgTable("report_cards", {
   id: uuid().primaryKey().defaultRandom(),
@@ -1570,6 +1573,7 @@ export const auditLog = pgTable("audit_log", {
     | "invoice.adjusted"
     | "invoice.voided"
     | "invoices.generated"
+    | "mark.changed"
     | "marks.saved"
     | "membership.granted"
     | "membership.revoked"
@@ -1580,6 +1584,7 @@ export const auditLog = pgTable("audit_log", {
     | "payment.reversed"
     | "report_card.finalised"
     | "report_card.released"
+    | "report_card.remade"
     | "sms.queued"
     | "students.imported"
   >().notNull(),
@@ -1612,6 +1617,7 @@ export const auditLog = pgTable("audit_log", {
     "invoice.adjusted",
     "invoice.voided",
     "invoices.generated",
+    "mark.changed",
     "marks.saved",
     "membership.granted",
     "membership.revoked",
@@ -1622,6 +1628,7 @@ export const auditLog = pgTable("audit_log", {
     "payment.reversed",
     "report_card.finalised",
     "report_card.released",
+    "report_card.remade",
     "sms.queued",
     "students.imported",
   ]),

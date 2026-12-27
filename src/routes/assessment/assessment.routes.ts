@@ -21,6 +21,7 @@ import {
   issueCertificateSchema,
   listAssessmentsQuerySchema,
   listCertificatesQuerySchema,
+  listedReportCardSchema,
   listReportCardsQuerySchema,
   meritListEntrySchema,
   meritListQuerySchema,
@@ -243,7 +244,8 @@ export const finaliseReportCard = createRoute({
     "Snapshots the computed content as it stands, so reprinting in two years "
     + "produces the same document — after a mark was corrected, after the "
     + "class was renamed, after the fee structure changed (CLAUDE.md §3 rule "
-    + "7). A finalised snapshot cannot be rewritten; the database refuses it.\n\n"
+    + "7). Until it is released it can be made again; after that the database "
+    + "refuses any change to it.\n\n"
     + "Positions are included only if the school publishes them.",
   middleware: [adminOnly],
   request: { body: jsonContentRequired(finaliseReportCardSchema, "Which child, which term") },
@@ -253,6 +255,28 @@ export const finaliseReportCard = createRoute({
     [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
       createErrorSchema(finaliseReportCardSchema),
       "Validation error, or nothing has been computed for this child yet",
+    ),
+    ...errorResponses,
+  },
+});
+
+export const remakeReportCard = createRoute({
+  tags,
+  method: "post",
+  path: "/report-cards/{id}/remake",
+  summary: "Make a report card again from the results as they are now",
+  description:
+    "For when a mark was put right, or a name corrected, after the card was "
+    + "made. The comments and attendance written on it stay. Only until it is "
+    + "released: what the parents have does not change under them.",
+  middleware: [adminOnly],
+  request: { params: IdUUIDParamsSchema },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(reportCardSchema, "As it is now"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(notFoundSchema, "Released already"),
+    [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
+      createErrorSchema(IdUUIDParamsSchema),
+      "Not an id, or nothing is computed for this child any more",
     ),
     ...errorResponses,
   },
@@ -296,6 +320,10 @@ export const releaseReportCard = createRoute({
     [HttpStatusCodes.CONFLICT]: jsonContent(
       notFoundSchema,
       "Not finalised, or already released",
+    ),
+    [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
+      createErrorSchema(IdUUIDParamsSchema),
+      "Not an id, or what is on the card has changed since it was made",
     ),
     ...errorResponses,
   },
@@ -350,7 +378,7 @@ export const listReportCards = createRoute({
   middleware: [anyStaff],
   request: { query: listReportCardsQuerySchema },
   responses: {
-    [HttpStatusCodes.OK]: jsonContent(z.array(reportCardSchema), "Report cards"),
+    [HttpStatusCodes.OK]: jsonContent(z.array(listedReportCardSchema), "Report cards"),
     ...errorResponses,
   },
 });
@@ -476,6 +504,7 @@ export type UnpublishAssessmentRoute = typeof unpublishAssessment;
 export type ComputeResultsRoute = typeof computeResults;
 export type ListTermResultsRoute = typeof listTermResults;
 export type FinaliseReportCardRoute = typeof finaliseReportCard;
+export type RemakeReportCardRoute = typeof remakeReportCard;
 export type UpdateReportCardRoute = typeof updateReportCard;
 export type ReleaseReportCardRoute = typeof releaseReportCard;
 export type GetReportCardRoute = typeof getReportCard;
