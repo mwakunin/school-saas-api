@@ -3,7 +3,7 @@ import * as HttpStatusCodes from "stoker/http-status-codes";
 import { jsonContent } from "stoker/openapi/helpers";
 import { createMessageObjectSchema, IdUUIDParamsSchema } from "stoker/openapi/schemas";
 
-import { forbiddenSchema, notFoundSchema, unauthorizedSchema } from "@/lib/constants";
+import { forbiddenSchema, notFoundSchema, pdfContent, unauthorizedSchema } from "@/lib/constants";
 import { requireAuth, requireMembershipRole } from "@/middlewares/auth";
 import { withMembership } from "@/middlewares/tenant";
 
@@ -145,8 +145,37 @@ export const childFees = createRoute({
   },
 });
 
+export const childReportCardPdf = createRoute({
+  tags,
+  method: "get",
+  path: "/portal/children/{id}/report-cards/{reportCardId}/pdf",
+  summary: "Download a report card",
+  description: "The page the school prints. Released cards only.",
+  middleware: guardianOnly,
+  request: { params: IdUUIDParamsSchema.extend({ reportCardId: z.uuid() }) },
+  responses: {
+    [HttpStatusCodes.OK]: pdfContent("The report card"),
+    ...errorResponses,
+  },
+});
+
+export const childReceipt = createRoute({
+  tags,
+  method: "get",
+  path: "/portal/children/{id}/payments/{paymentId}/receipt",
+  summary: "Download a receipt",
+  middleware: guardianOnly,
+  request: { params: IdUUIDParamsSchema.extend({ paymentId: z.uuid() }) },
+  responses: {
+    [HttpStatusCodes.OK]: pdfContent("The receipt"),
+    ...errorResponses,
+  },
+});
+
 export type ClaimRoute = typeof claim;
 export type MyChildrenRoute = typeof myChildren;
 export type ChildResultsRoute = typeof childResults;
 export type ChildReportCardsRoute = typeof childReportCards;
 export type ChildFeesRoute = typeof childFees;
+export type ChildReportCardPdfRoute = typeof childReportCardPdf;
+export type ChildReceiptRoute = typeof childReceipt;

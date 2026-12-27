@@ -12,6 +12,8 @@ import {
   terms,
 } from "@/db/schema";
 
+import type { SchoolHeading } from "./printed-page";
+
 /**
  * Turning marks and judgements into a term result.
  *
@@ -450,8 +452,10 @@ export async function computePositions(
   return result.rows.length;
 }
 
+/** Everything a printed report card needs, frozen at finalisation. */
 export interface ReportCardSnapshot {
-  /** Everything a printed report card needs, frozen at finalisation. */
+  /** Absent from cards finalised before it was kept. */
+  school?: SchoolHeading;
   student: {
     id: string;
     admissionNumber: string;
@@ -484,6 +488,24 @@ export interface ReportCardSnapshot {
     competencies: Array<{ title: string; code: string | null; level: PerformanceLevel }>;
   }>;
   finalisedAt: string;
+}
+
+/** Everything a printed transition certificate needs, frozen at issue. */
+export interface CertificateSnapshot {
+  /** Absent from certificates issued before it was kept. */
+  school?: SchoolHeading;
+  milestone: "grade_6" | "grade_9";
+  student: {
+    name: string;
+    admissionNumber: string;
+    upiNumber: string | null;
+    dateOfBirth: string | null;
+  };
+  completed: { gradeLevelName: string; streamName: string; termNumber: number };
+  levelReduction: LevelReduction;
+  learningAreas: Pick<ReportCardSnapshot["learningAreas"][number], "name" | "sequence" | "meanScore" | "overallLevel">[];
+  headComment: string | null;
+  issuedAt: string;
 }
 
 /** The stream and grade a term result belongs to, for the snapshot header. */

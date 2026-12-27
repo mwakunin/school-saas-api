@@ -8,6 +8,7 @@ import {
   forbiddenSchema,
   idempotencyKeySchema,
   notFoundSchema,
+  pdfContent,
   unauthorizedSchema,
 } from "@/lib/constants";
 import { requireMembershipRole } from "@/middlewares/auth";
@@ -331,6 +332,22 @@ export const listPayments = createRoute({
   },
 });
 
+export const getReceipt = createRoute({
+  tags,
+  method: "get",
+  path: "/payments/{id}/receipt",
+  summary: "Print a receipt",
+  description:
+    "What was paid, the terms it went towards, and the balance on the day it "
+    + "is printed. A reversed payment prints with REVERSED across it.",
+  middleware: [money],
+  request: { params: IdUUIDParamsSchema },
+  responses: {
+    [HttpStatusCodes.OK]: pdfContent("The receipt, with its QR"),
+    ...errorResponses,
+  },
+});
+
 export const reversePayment = createRoute({
   tags,
   method: "post",
@@ -438,5 +455,6 @@ export type AddLineRoute = typeof addLine;
 export type VoidInvoiceRoute = typeof voidInvoice;
 export type RecordPaymentRoute = typeof recordPayment;
 export type ListPaymentsRoute = typeof listPayments;
+export type GetReceiptRoute = typeof getReceipt;
 export type ReversePaymentRoute = typeof reversePayment;
 export type ListBalancesRoute = typeof listBalances;

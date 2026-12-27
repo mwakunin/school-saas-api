@@ -3,7 +3,7 @@ import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
 import type { AppDb } from "@/db";
-import type { ReportCardSnapshot } from "@/lib/assessment";
+import type { CertificateSnapshot, ReportCardSnapshot } from "@/lib/assessment";
 import type { TenantRouteHandler } from "@/lib/types";
 
 import {
@@ -25,6 +25,8 @@ import { computePositions, computeTermResults } from "@/lib/assessment";
 import { recordAudit } from "@/lib/audit";
 import { todayInBusinessZone } from "@/lib/dates";
 import { isForeignKeyViolation, isUniqueViolation } from "@/lib/db-errors";
+import { sendPdf } from "@/lib/pdf";
+import { certificateDocument, reportCardDocument, schoolHeading } from "@/lib/printed-documents";
 import { mintVerificationCode, qrSvgFor, verificationUrlFor } from "@/lib/verification";
 
 import type {
@@ -32,7 +34,9 @@ import type {
   CreateAssessmentRoute,
   FinaliseReportCardRoute,
   GetAssessmentRoute,
+  GetCertificatePdfRoute,
   GetCertificateRoute,
+  GetReportCardPdfRoute,
   GetReportCardRoute,
   IssueCertificateRoute,
   ListAssessmentsRoute,
@@ -605,6 +609,7 @@ export const finaliseReportCard: TenantRouteHandler<FinaliseReportCardRoute> = a
   }
 
   const snapshot: ReportCardSnapshot = {
+    school: await schoolHeading(db, c.var.school.id),
     student: {
       id: context.studentId,
       admissionNumber: context.admissionNumber,
@@ -779,6 +784,18 @@ export const getReportCard: TenantRouteHandler<GetReportCardRoute> = async (c) =
       ? await qrSvgFor(row.verificationCode)
       : null,
   }, HttpStatusCodes.OK);
+};
+
+export const getReportCardPdf: TenantRouteHandler<GetReportCardPdfRoute> = async (c) => {
+  const [card] = await c.var.db
+    .select()
+    .from(reportCards)
+    .where(eq(reportCards.id, c.req.valid("param").id));
+
+  if (!card)
+    return c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND);
+
+  return sendPdf(c, await reportCardDocument(c.var.db, card));
 };
 
 export const listReportCards: TenantRouteHandler<ListReportCardsRoute> = async (c) => {
@@ -1066,7 +1083,8 @@ export const issueCertificate: TenantRouteHandler<IssueCertificateRoute> = async
    * application, a lost original — has to produce the same page, whatever has
    * happened to the marks behind it since.
    */
-  const snapshot = {
+  const snapshot: CertificateSnapshot = {
+    school: await schoolHeading(db, c.var.school.id),
     milestone,
     student: {
       name: [context.givenName, context.middleNames, context.familyName]
@@ -1204,4 +1222,16 @@ export const getCertificate: TenantRouteHandler<GetCertificateRoute> = async (c)
     verificationUrl: verificationUrlFor(row.verificationCode),
     verificationQrSvg: await qrSvgFor(row.verificationCode),
   }, HttpStatusCodes.OK);
+};
+
+export const getCertificatePdf: TenantRouteHandler<GetCertificatePdfRoute> = async (c) => {
+  const [certificate] = await c.var.db
+    .select()
+    .from(transitionCertificates)
+    .where(eq(transitionCertificates.id, c.req.valid("param").id));
+
+  if (!certificate)
+    return c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND);
+
+  return sendPdf(c, await certificateDocument(c.var.db, certificate));
 };

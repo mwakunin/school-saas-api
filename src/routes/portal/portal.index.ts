@@ -23,6 +23,8 @@ router
   .openapi(routes.myChildren, handlers.myChildren)
   .openapi(routes.childResults, handlers.childResults)
   .openapi(routes.childReportCards, handlers.childReportCards)
-  .openapi(routes.childFees, handlers.childFees);
+  .openapi(routes.childFees, handlers.childFees)
+  .openapi(routes.childReportCardPdf, handlers.childReportCardPdf)
+  .openapi(routes.childReceipt, handlers.childReceipt);
 
 export default router;

@@ -6,6 +6,7 @@ import { createErrorSchema, createMessageObjectSchema, IdUUIDParamsSchema } from
 import {
   forbiddenSchema,
   notFoundSchema,
+  pdfContent,
   unauthorizedSchema,
 } from "@/lib/constants";
 import { requireMembershipRole } from "@/middlewares/auth";
@@ -257,6 +258,20 @@ export const getReportCard = createRoute({
   },
 });
 
+export const getReportCardPdf = createRoute({
+  tags,
+  method: "get",
+  path: "/report-cards/{id}/pdf",
+  summary: "Print a report card",
+  description: "From the frozen snapshot, so a reprint says what the first one said.",
+  middleware: [anyStaff],
+  request: { params: IdUUIDParamsSchema },
+  responses: {
+    [HttpStatusCodes.OK]: pdfContent("The report card, with its QR"),
+    ...errorResponses,
+  },
+});
+
 export const listReportCards = createRoute({
   tags,
   method: "get",
@@ -368,11 +383,25 @@ export const getCertificate = createRoute({
   },
 });
 
+export const getCertificatePdf = createRoute({
+  tags,
+  method: "get",
+  path: "/transition-certificates/{id}/pdf",
+  summary: "Print a transition certificate",
+  middleware: [anyStaff],
+  request: { params: IdUUIDParamsSchema },
+  responses: {
+    [HttpStatusCodes.OK]: pdfContent("The certificate, with its QR"),
+    ...errorResponses,
+  },
+});
+
 export type ListAssessmentsRoute = typeof listAssessments;
 export type MeritListRoute = typeof meritList;
 export type IssueCertificateRoute = typeof issueCertificate;
 export type ListCertificatesRoute = typeof listCertificates;
 export type GetCertificateRoute = typeof getCertificate;
+export type GetCertificatePdfRoute = typeof getCertificatePdf;
 export type CreateAssessmentRoute = typeof createAssessment;
 export type GetAssessmentRoute = typeof getAssessment;
 export type SaveScoresRoute = typeof saveScores;
@@ -383,4 +412,5 @@ export type ListTermResultsRoute = typeof listTermResults;
 export type FinaliseReportCardRoute = typeof finaliseReportCard;
 export type ReleaseReportCardRoute = typeof releaseReportCard;
 export type GetReportCardRoute = typeof getReportCard;
+export type GetReportCardPdfRoute = typeof getReportCardPdf;
 export type ListReportCardsRoute = typeof listReportCards;

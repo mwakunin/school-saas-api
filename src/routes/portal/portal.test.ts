@@ -5,13 +5,14 @@ import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
 import db from "@/db";
-import { auditLog, guardians, memberships, studentGuardians, user } from "@/db/schema";
+import { auditLog, enrollments, guardians, memberships, reportCards, studentGuardians, user } from "@/db/schema";
 import { redis } from "@/lib/redis";
 import {
   addMembership,
   backendPid,
   lastCodeFor,
   makeInvoice,
+  makePayment,
   makeSchool,
   makeStream,
   makeStudent,
@@ -395,6 +396,58 @@ describe("parent portal", () => {
 
       // An admin is not a parent. A person who is both holds two memberships.
       expect(res.status).toBe(403);
+    });
+  });
+
+  describe("downloading documents", () => {
+    it("gives a parent their own child's receipt and released report card, and no other", async () => {
+      const ctx = await seed("alpha");
+      const phone = nextPhone();
+      const { children: [mine] } = await ctx.family(phone, ["2026/001"]);
+      const { children: [theirs] } = await ctx.family(nextPhone(), ["2026/002"]);
+      const parent = await guardianLogin(ctx.school.id, phone);
+      await post("/portal/claim", {}, jsonHeaders("alpha", parent));
+
+      const cardFor = async (studentId: string, releasedAt: Date | null) => {
+        const [placement] = await db.select().from(enrollments).where(eq(enrollments.studentId, studentId));
+        const [card] = await db.insert(reportCards).values({
+          schoolId: ctx.school.id,
+          enrollmentId: placement.id,
+          termId: ctx.school.terms[releasedAt ? 0 : 1].id,
+          snapshot: {
+            student: { admissionNumber: "2026/001", name: "Amina Hassan" },
+            class: { gradeLevelName: "Grade 4", streamName: "Blue" },
+            showsPositions: false,
+            levelReduction: "lowest",
+            learningAreas: [],
+          },
+          finalisedAt: new Date(),
+          releasedAt,
+        }).returning();
+        return card.id;
+      };
+      const receipt = await makePayment(ctx.school, mine, { amountCents: 500_000 });
+      const other = await makePayment(ctx.school, theirs, { amountCents: 500_000 });
+      const released = await cardFor(mine.id, new Date());
+      const unreleased = await cardFor(mine.id, null);
+      const theirCard = await cardFor(theirs.id, new Date());
+
+      const open = (path: string) => app.request(`/portal/children/${path}`, { headers: tenantHeaders("alpha", parent) });
+      for (const path of [`${mine.id}/payments/${receipt.id}/receipt`, `${mine.id}/report-cards/${released}/pdf`]) {
+        const res = await open(path);
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toBe("application/pdf");
+        expect(res.headers.get("cache-control")).toBe("no-store");
+        expect((await res.text()).slice(0, 5)).toBe("%PDF-");
+      }
+      for (const path of [
+        `${theirs.id}/payments/${other.id}/receipt`,
+        `${mine.id}/payments/${other.id}/receipt`,
+        `${mine.id}/report-cards/${unreleased}/pdf`,
+        `${theirs.id}/report-cards/${theirCard}/pdf`,
+        `${mine.id}/report-cards/${theirCard}/pdf`,
+      ])
+        expect((await open(path)).status, path).toBe(404);
     });
   });
 
