@@ -85,10 +85,11 @@ async function structureDetail(db: AppDb, structureId: string) {
 }
 
 /** The parts of a fee item worth keeping once it has been changed or removed. */
-type FeeItemFacts = Pick<typeof feeItems.$inferSelect, "name" | "amountCents" | "isOptional">;
+type FeeItemFacts = Pick<typeof feeItems.$inferSelect, "id" | "name" | "amountCents" | "isOptional">;
 
-function feeFacts({ name, amountCents, isOptional }: FeeItemFacts): FeeItemFacts {
-  return { name, amountCents, isOptional };
+/** With its id: two fees may share a name and an amount. */
+function feeFacts({ id, name, amountCents, isOptional }: FeeItemFacts): FeeItemFacts {
+  return { id, name, amountCents, isOptional };
 }
 
 /**
@@ -206,13 +207,13 @@ export const createStructure: TenantRouteHandler<CreateStructureRoute> = async (
         })
         .returning();
 
-      await tx.insert(feeItems).values(body.items.map(item => ({
+      const items = await tx.insert(feeItems).values(body.items.map(item => ({
         schoolId,
         feeStructureId: structure.id,
         name: item.name,
         amountCents: item.amountCents,
         isOptional: item.isOptional,
-      })));
+      }))).returning();
 
       await recordFeeChange(
         tx,
@@ -224,7 +225,7 @@ export const createStructure: TenantRouteHandler<CreateStructureRoute> = async (
           termId: body.termId,
           gradeLevelId: body.gradeLevelId,
           boardingStatus: body.boardingStatus,
-          items: body.items.map(feeFacts),
+          items: items.map(feeFacts),
         },
       );
 
@@ -255,14 +256,15 @@ export const addItem: TenantRouteHandler<AddItemRoute> = async (c) => {
   const body = c.req.valid("json");
   const db = c.var.db;
 
+  let added: typeof feeItems.$inferSelect;
   try {
-    await db.insert(feeItems).values({
+    [added] = await db.insert(feeItems).values({
       schoolId: c.var.school.id,
       feeStructureId: id,
       name: body.name,
       amountCents: body.amountCents,
       isOptional: body.isOptional,
-    });
+    }).returning();
   }
   catch (err) {
     if (isForeignKeyViolation(err)) {
@@ -279,7 +281,7 @@ export const addItem: TenantRouteHandler<AddItemRoute> = async (c) => {
     { schoolId: c.var.school.id, actorId: c.var.user!.id },
     id,
     `Added the fee ${body.name} at ${body.amountCents} cents`,
-    { change: "added", after: feeFacts(body) },
+    { change: "added", after: feeFacts(added) },
   );
 
   return c.json((await structureDetail(db, id))!, HttpStatusCodes.CREATED);
@@ -361,10 +363,15 @@ export const generate: TenantRouteHandler<GenerateRoute> = async (c) => {
 
   // Invisible under RLS if it belongs to another school, so this doubles as
   // the tenant check.
-  const [term] = await db
+  const findTerm = db
     .select({ id: terms.id })
     .from(terms)
     .where(eq(terms.id, body.termId));
+
+  // One run per term at a time: the second waits here, then finds the first
+  // one's invoices and skips them. It does not hold up anything that only
+  // points at the term.
+  const [term] = body.dryRun ? await findTerm : await findTerm.for("no key update");
 
   if (!term) {
     return c.json(

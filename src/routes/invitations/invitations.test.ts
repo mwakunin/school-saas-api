@@ -4,8 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
-import db from "@/db";
-import { auditLog, invitations, memberships, session, user } from "@/db/schema";
+import db, { pool } from "@/db";
+import { auditLog, invitations, memberships, outbox, session, user } from "@/db/schema";
 import { drainOutbox } from "@/jobs/outbox-worker";
 import { sentEmails } from "@/lib/email";
 import { PermanentFailure } from "@/lib/outbox";
@@ -164,6 +164,42 @@ describe("staff invitations", () => {
       expect((await signInWith(email, PASSWORD)).status).toBe(200);
       const [owner] = await db.select().from(user).where(eq(user.email, email));
       expect(owner).toMatchObject({ emailVerified: true, name: "Grace Wanjiku" });
+    });
+
+    it("sets one password when two schools' links are opened at once", async () => {
+      const [alpha, beta] = [await seed("alpha"), await seed("beta")];
+      const { email } = await signUpWithEmail(nextEmail(), "the-strangers-password");
+      const links = [await invited(alpha, email!), await invited(beta, email!)];
+      const passwords = ["chosen-at-alpha", "chosen-at-beta"];
+
+      const answers = await Promise.all([alpha, beta].map((ctx, i) => ctx.accept(links[i].token, passwords[i])));
+
+      // Whoever is told theirs was set can sign in with it.
+      expect(answers.map(a => a.status)).toEqual([200, 200]);
+      const set = await Promise.all(answers.map(async a => (await a.json()).passwordSet as boolean));
+      expect(set.toSorted()).toEqual([false, true]);
+      const working = await Promise.all(passwords.map(async p => (await signInWith(email!, p)).status === 200));
+      expect(working).toEqual(set);
+    });
+
+    it("changes nothing about the account when the password cannot be saved", async () => {
+      const ctx = await seed();
+      const { email } = await signUpWithEmail(nextEmail(), "the-first-password");
+      const { token } = await invited(ctx, email!);
+
+      await pool.query(`REVOKE INSERT ON "account" FROM school_auth`);
+      try {
+        expect((await ctx.accept(token, PASSWORD)).status).toBe(500);
+      }
+      finally {
+        await pool.query(`GRANT INSERT ON "account" TO school_auth`);
+      }
+
+      // Half of it would leave an account nobody can sign in to.
+      const [untouched] = await db.select().from(user).where(eq(user.email, email!));
+      expect(untouched.emailVerified).toBe(false);
+      expect((await signInWith(email!, "the-first-password")).status).toBe(200);
+      expect((await ctx.accept(token, PASSWORD)).status).toBe(200);
     });
 
     it("gives back a role the school had taken away", async () => {
@@ -342,6 +378,21 @@ describe("staff invitations", () => {
       expect(lastLink().searchParams.get("token")).toBe(token);
       expect((await ctx.accept(token, PASSWORD)).status).toBe(200);
       expect((await send("POST", `/invitations/${id}/resend`, ctx.asHead)).status).toBe(409);
+    });
+
+    it("marks a repeated attempt at one email as the same email, and a new request as another", async () => {
+      const ctx = await seed();
+      const { id } = await invited(ctx, nextEmail());
+      // The email went, and the answer that it had was lost.
+      await db.update(outbox).set({ status: "pending", availableAt: new Date() });
+      await drainOutbox();
+      await send("POST", `/invitations/${id}/resend`, ctx.asHead);
+      await drainOutbox();
+
+      const [first, again, asked] = sentEmails.map(m => m.idempotencyKey);
+      expect(first).toEqual(expect.any(String));
+      expect(again).toBe(first);
+      expect(asked).not.toBe(first);
     });
 
     it("lets a new invitation replace one that ran out, whose link stays dead", async () => {

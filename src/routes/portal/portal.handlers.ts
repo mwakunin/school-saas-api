@@ -115,22 +115,25 @@ export const claim: TenantRouteHandler<ClaimRoute> = async (c) => {
     .from(user)
     .where(eq(user.id, userId));
 
-  const matchers = [];
+  const byPhone = [];
+  const byEmail = [];
   const matchedOn: Array<"phone" | "email"> = [];
 
   if (account?.phoneNumber && account.phoneNumberVerified) {
     // Normalised, because the school may hold `0712…` where the account holds
     // `+254712…` and they are the same number (rule 10).
     const normalized = normalizeKenyanPhone(account.phoneNumber) ?? account.phoneNumber;
-    matchers.push(eq(guardians.phone, normalized), eq(guardians.altPhone, normalized));
+    byPhone.push(eq(guardians.phone, normalized), eq(guardians.altPhone, normalized));
     matchedOn.push("phone");
   }
 
   if (account?.email && account.emailVerified) {
     // Accounts hold it in lower case; the office types it as it was given.
-    matchers.push(eq(sql`lower(${guardians.email})`, account.email.toLowerCase()));
+    byEmail.push(eq(sql`lower(${guardians.email})`, account.email.toLowerCase()));
     matchedOn.push("email");
   }
+
+  const matchers = [...byPhone, ...byEmail];
 
   if (matchers.length === 0) {
     return c.json(
@@ -180,8 +183,15 @@ export const claim: TenantRouteHandler<ClaimRoute> = async (c) => {
         .where(and(
           eq(guardians.id, unclaimed[0].id),
           isNull(guardians.userId),
-          // Again, in case the office replaced the number since it was read.
-          or(...matchers),
+          /*
+           * Whoever holds an account's number can sign in to it, and numbers
+           * change hands. So an account that has one is known by that number:
+           * its email alone may only show whose account it used to be.
+           *
+           * Checked here, in case the office replaced the number since the
+           * record was read.
+           */
+          or(...(byPhone.length > 0 ? byPhone : byEmail)),
         ))
         .returning({ id: guardians.id });
 
