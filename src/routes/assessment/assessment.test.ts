@@ -7,10 +7,12 @@ import app from "@/app";
 import db from "@/db";
 import {
   assessmentScores,
+  competencies,
   enrollments,
   learningAreas,
   reportCards,
   schools,
+  streams,
   termResults,
   terms,
 } from "@/db/schema";
@@ -43,6 +45,10 @@ function jsonHeaders(subdomain: string, user: TestUser) {
 
 function post(path: string, body: unknown, headers: Record<string, string>) {
   return app.request(path, { method: "POST", headers, body: JSON.stringify(body) });
+}
+
+function patch(path: string, body: unknown, headers: Record<string, string>) {
+  return app.request(path, { method: "PATCH", headers, body: JSON.stringify(body) });
 }
 
 function put(path: string, body: unknown, headers: Record<string, string>) {
@@ -207,6 +213,30 @@ describe("assessment", () => {
       expect(again.skippedExisting).toBeGreaterThan(0);
     });
 
+    it("puts the school's own words where a placeholder was", async () => {
+      const { admin, teacher, subStrands, subdomain } = await seed("alpha");
+      const change = (user: TestUser) => app.request(`/competencies/${subStrands[0].id}`, {
+        method: "PATCH",
+        headers: jsonHeaders(subdomain, user),
+        body: JSON.stringify({ title: "Whole numbers" }),
+      });
+
+      expect((await change(teacher)).status).toBe(403);
+      const area = await (await change(admin)).json();
+
+      expect(area.strands[0].children[0]).toMatchObject({ title: "Whole numbers", code: "1.1", isPlaceholder: false });
+      expect(area.strands[0].children[1].isPlaceholder).toBe(true);
+
+      const elsewhere = await makeSchool({ subdomain: "beta" });
+      const stranger = await signInAt(elsewhere.id, "admin");
+      const res = await app.request(`/competencies/${subStrands[0].id}`, {
+        method: "PATCH",
+        headers: jsonHeaders("beta", stranger),
+        body: JSON.stringify({ title: "Theirs" }),
+      });
+      expect(res.status).toBe(404);
+    });
+
     it("names the field when an area is added twice, rather than falling over", async () => {
       const { admin, subdomain } = await seed("alpha");
 
@@ -331,6 +361,74 @@ describe("assessment", () => {
       }, jsonHeaders("alpha", bursar));
 
       expect(res.status).toBe(403);
+    });
+  });
+
+  describe("correcting how an assessment was set up", () => {
+    it("changes what is given and leaves the rest", async () => {
+      const ctx = await seed("alpha");
+      const assessment = await makeAssessment(ctx, { weight: 2 });
+
+      const res = await patch(`/assessments/${assessment.id}`, {
+        title: "Mid-term Exam",
+        maxScore: 50,
+        weight: null,
+      }, jsonHeaders("alpha", ctx.teacher));
+
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({
+        title: "Mid-term Exam",
+        maxScore: 50,
+        weight: null,
+        kind: "exam",
+        streamId: ctx.blue.id,
+      });
+    });
+
+    it("refuses a weight too small to be kept", async () => {
+      const ctx = await seed("alpha");
+      const headers = jsonHeaders("alpha", ctx.teacher);
+      const { id, ...assessment } = await makeAssessment(ctx, { weight: 0.01 });
+      expect(assessment.weight).toBe("0.01");
+
+      expect((await patch(`/assessments/${id}`, { weight: 0.004 }, headers)).status).toBe(422);
+      const { termId, learningAreaId, title, kind } = assessment;
+      expect((await post("/assessments", { termId, learningAreaId, title, kind, weight: 0.004 }, headers)).status).toBe(422);
+    });
+
+    it("keeps the total at or above the highest mark entered", async () => {
+      const ctx = await seed("alpha");
+      const assessment = await makeAssessment(ctx);
+      const headers = jsonHeaders("alpha", ctx.teacher);
+      await put(`/assessments/${assessment.id}/scores`, {
+        scores: [{ enrollmentId: ctx.pupils[0].enrolmentId, rawScore: 62 }],
+      }, headers);
+
+      const low = await patch(`/assessments/${assessment.id}`, { maxScore: 60 }, headers);
+      expect(low.status).toBe(422);
+      expect((await low.json()).error.issues[0].message).toContain("already has 62");
+      // Without a total there is nothing for 62 to be out of.
+      expect((await patch(`/assessments/${assessment.id}`, { maxScore: null }, headers)).status).toBe(422);
+      expect((await patch(`/assessments/${assessment.id}`, { maxScore: 62 }, headers)).status).toBe(200);
+    });
+
+    it("does not put a total on levels already given", async () => {
+      const ctx = await seed("alpha");
+      const observation = await makeAssessment(ctx, { kind: "observation", maxScore: undefined });
+      const headers = jsonHeaders("alpha", ctx.teacher);
+      await put(`/assessments/${observation.id}/scores`, {
+        scores: [{ enrollmentId: ctx.pupils[0].enrolmentId, competencyId: ctx.subStrands[0].id, level: "meeting" }],
+      }, headers);
+
+      expect((await patch(`/assessments/${observation.id}`, { maxScore: 30 }, headers)).status).toBe(422);
+    });
+
+    it("409s a published one, and 404s another school's", async () => {
+      const ctx = await withMarks("alpha");
+      const beta = await seed("beta");
+
+      expect((await patch(`/assessments/${ctx.assessment.id}`, { title: "X" }, jsonHeaders("alpha", ctx.teacher))).status).toBe(409);
+      expect((await patch(`/assessments/${ctx.assessment.id}`, { title: "X" }, jsonHeaders("beta", beta.teacher))).status).toBe(404);
     });
   });
 
@@ -683,6 +781,36 @@ describe("assessment", () => {
     });
   });
 
+  describe("who was in a class during a term", () => {
+    const rollOf = async (ctx: Awaited<ReturnType<typeof seed>>, term: number) =>
+      app.request(`/streams/${ctx.blue.id}/roll?termId=${ctx.school.terms[term].id}`, {
+        headers: tenantHeaders(ctx.subdomain, ctx.teacher),
+      });
+
+    it("lists a child in every term they were there for, and in no other", async () => {
+      const ctx = await seed("alpha");
+      const [leaver] = ctx.pupils;
+      const exitedOn = ctx.school.terms[0].endsOn;
+      await post(`/students/${leaver.student.id}/exit`, { status: "transferred_out", exitedOn }, jsonHeaders("alpha", ctx.admin));
+
+      const first = await (await rollOf(ctx, 0)).json();
+      expect(first).toHaveLength(3);
+      expect(first.find((p: { enrollmentId: string }) => p.enrollmentId === leaver.enrolmentId)).toMatchObject({
+        studentId: leaver.student.id,
+        admissionNumber: "2026/001",
+        givenName: "Wanjiku",
+        endedOn: exitedOn,
+      });
+      expect(await (await rollOf(ctx, 1)).json()).toHaveLength(2);
+    });
+
+    it("404s a class at another school", async () => {
+      const ctx = await seed("alpha");
+      const beta = await seed("beta");
+      expect((await rollOf({ ...ctx, blue: beta.blue }, 0)).status).toBe(404);
+    });
+  });
+
   describe("children who left mid-term", () => {
     it("still gets a result for the term they were present for", async () => {
       const ctx = await seed("alpha");
@@ -904,6 +1032,34 @@ describe("assessment", () => {
       expect(maths.overallLevel).toBe("exceeding");
     });
 
+    it("prints the strands in the order of the curriculum", async () => {
+      const ctx = await seed("alpha");
+      // Two strands with the same number, which the curriculum puts by title,
+      // and an id for the second that would put it first.
+      const values = { schoolId: ctx.school.id, learningAreaId: ctx.maths.id };
+      await db.insert(competencies).values([
+        { ...values, id: "ffffffff-ffff-4fff-8fff-ffffffffffff", title: "Angles", sequence: 90 },
+        { ...values, id: "00000000-0000-4000-8000-000000000000", title: "Bearings", sequence: 90 },
+      ]);
+      ctx.subStrands.push(...await db.insert(competencies).values([
+        { ...values, parentId: "ffffffff-ffff-4fff-8fff-ffffffffffff", title: "Measuring angles", sequence: 2 },
+        { ...values, parentId: "00000000-0000-4000-8000-000000000000", title: "Reading a compass", sequence: 1 },
+      ]).returning());
+
+      const observation = await makeAssessment(ctx, { title: "Project", kind: "observation", maxScore: undefined });
+      await put(`/assessments/${observation.id}/scores`, {
+        scores: ctx.subStrands.toReversed().map((strand: { id: string }) => ({ enrollmentId: ctx.pupils[0].enrolmentId, competencyId: strand.id, level: "meeting" })),
+      }, jsonHeaders("alpha", ctx.teacher));
+      await post(`/assessments/${observation.id}/publish`, {}, jsonHeaders("alpha", ctx.teacher));
+      await post("/term-results/compute", { termId: ctx.term.id }, jsonHeaders("alpha", ctx.admin));
+
+      const card = await (await post("/report-cards/finalise", { enrollmentId: ctx.pupils[0].enrolmentId, termId: ctx.term.id }, jsonHeaders("alpha", ctx.admin))).json();
+      const maths = card.snapshot.learningAreas.find((area: { name: string }) => area.name === "Mathematics");
+      const inOrder = ctx.subStrands.map((strand: { title: string }) => strand.title);
+      expect(inOrder.length).toBeGreaterThan(3);
+      expect(maths.competencies.map((strand: { title: string }) => strand.title)).toEqual(inOrder);
+    });
+
     it("does not change when the marks behind it change", async () => {
       const ctx = await computed("alpha");
       const card = await (await post("/report-cards/finalise", {
@@ -953,6 +1109,50 @@ describe("assessment", () => {
           .set({ snapshot: { tampered: true } })
           .where(eq(reportCards.id, card.id)),
       ).rejects.toThrow();
+    });
+
+    it("lists one class's cards, or one child's", async () => {
+      const ctx = await computed("alpha");
+      const headers = jsonHeaders("alpha", ctx.admin);
+      for (const pupil of ctx.pupils.slice(0, 2))
+        await post("/report-cards/finalise", { enrollmentId: pupil.enrolmentId, termId: ctx.term.id }, headers);
+      const green = await makeStream(ctx.school, 4, "Green");
+      const listed = async (more: string) =>
+        (await (await app.request(`/report-cards?termId=${ctx.term.id}${more}`, { headers })).json()) as { enrollmentId: string }[];
+
+      expect(await listed(`&streamId=${ctx.blue.id}`)).toHaveLength(2);
+      expect(await listed(`&streamId=${green.id}`)).toHaveLength(0);
+      const own = await listed(`&enrollmentId=${ctx.pupils[1].enrolmentId}`);
+      expect(own.map(card => card.enrollmentId)).toEqual([ctx.pupils[1].enrolmentId]);
+    });
+
+    it("takes the comments of the class teacher and the head, until the parents have it", async () => {
+      const ctx = await computed("alpha");
+      const admin = jsonHeaders("alpha", ctx.admin);
+      const teacher = jsonHeaders("alpha", ctx.teacher);
+      const card = await (await post("/report-cards/finalise", { enrollmentId: ctx.pupils[0].enrolmentId, termId: ctx.term.id }, admin)).json();
+      const write = (body: object, headers = teacher) => patch(`/report-cards/${card.id}`, body, headers);
+
+      // Somebody else's class.
+      expect((await write({ classTeacherComment: "A strong term." })).status).toBe(403);
+      const { userId } = await (await app.request("/me", { headers: teacher })).json();
+      await db.update(streams).set({ classTeacherId: userId }).where(eq(streams.id, ctx.blue.id));
+      const written = await write({ classTeacherComment: "A strong term.", attendancePresent: 58, attendanceTotal: 62 });
+      expect(written.status).toBe(200);
+      expect(await written.json()).toMatchObject({ classTeacherComment: "A strong term.", attendancePresent: 58, attendanceTotal: 62, snapshot: card.snapshot });
+
+      expect((await write({ headComment: "Promoted." })).status).toBe(403);
+      expect((await write({ headComment: "Promoted." }, admin)).status).toBe(200);
+      expect((await write({ attendancePresent: 63 })).status).toBe(422);
+      expect((await write({ attendanceTotal: null })).status).toBe(422);
+      expect((await write({})).status).toBe(422);
+      const cleared = await (await write({ attendancePresent: null, attendanceTotal: null })).json();
+      expect(cleared).toMatchObject({ attendancePresent: null, attendanceTotal: null, classTeacherComment: "A strong term.", headComment: "Promoted." });
+
+      await post(`/report-cards/${card.id}/release`, {}, admin);
+      expect((await write({ headComment: "Changed since." }, admin)).status).toBe(409);
+      const elsewhere = await seed("beta");
+      expect((await write({ headComment: "Not ours." }, jsonHeaders("beta", elsewhere.admin))).status).toBe(404);
     });
 
     it("omits positions entirely for a school that does not rank children", async () => {

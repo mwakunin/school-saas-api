@@ -45,6 +45,8 @@ export function abilities(pupils: SeededPupil[]): Map<string, number> {
 export interface HistoryOptions {
   /** Which streams get finalised, released report cards. */
   reportCardStreamIds: Set<string>;
+  /** A class whose last finished term is made up but not with the parents yet, to finish in front of a head. */
+  waitingStreamId: string;
 }
 
 export async function seedHistory(
@@ -52,7 +54,7 @@ export async function seedHistory(
   curriculum: Curriculum,
   register: Register,
   options: HistoryOptions,
-): Promise<{ assessments: number; reportCards: number }> {
+): Promise<{ assessments: number; releasedCards: number; waitingCards: number }> {
   const rng = new Rng(90210);
   const ability = abilities(register.pupils);
   const teacher = ctx.api("teacher");
@@ -62,7 +64,8 @@ export async function seedHistory(
   const observed = curriculum.areas.find(a => a.name === OBSERVED)!;
 
   let assessments = 0;
-  let reportCards = 0;
+  let releasedCards = 0;
+  let waitingCards = 0;
 
   // Terms 1 and 2. Term 3 is in progress and belongs to 06-current.ts.
   for (const term of ctx.terms.filter(t => t.number <= 2)) {
@@ -152,35 +155,49 @@ export async function seedHistory(
      */
     await head.post("/term-results/compute", { termId: term.id });
 
-    for (const streamId of options.reportCardStreamIds) {
-      for (const pupil of register.byStream.get(streamId)!) {
+    const streamIds = [...options.reportCardStreamIds];
+    if (term.number === 2)
+      streamIds.push(options.waitingStreamId);
+    for (const streamId of streamIds) {
+      const waiting = streamId === options.waitingStreamId;
+      const roll = register.byStream.get(streamId)!;
+      for (const [index, pupil] of roll.entries()) {
         const present = rng.int(56, 65);
         const card = await head.post("/report-cards/finalise", {
           enrollmentId: pupil.enrollmentId,
           termId: term.id,
-          classTeacherComment: rng.pick([
-            "A steady term. Reads well and is starting to explain her thinking.",
-            "Works hard and asks good questions. Needs to check his work before handing it in.",
-            "Has grown in confidence this term, particularly in group work.",
-            "Capable, but easily distracted. More consistency next term.",
-            "Excellent participation. Should keep up the reading at home.",
-          ]),
-          headComment: rng.pick([
-            "Well done. Keep it up.",
-            "A promising term's work.",
-            "We would like to see more consistency next term.",
-          ]),
+          classTeacherComment: waiting && index > roll.length * 0.6
+            ? undefined
+            : rng.pick([
+                "A steady term. Reads well and is starting to explain the reasoning behind an answer.",
+                "Works hard and asks good questions. Needs to check work before handing it in.",
+                "Has grown in confidence this term, particularly in group work.",
+                "Capable, but easily distracted. More consistency next term.",
+                "Excellent participation. Should keep up the reading at home.",
+              ]),
+          headComment: waiting
+            ? undefined
+            : rng.pick([
+                "Well done. Keep it up.",
+                "A promising term's work.",
+                "We would like to see more consistency next term.",
+              ]),
           attendancePresent: present,
           attendanceTotal: 65,
         });
 
         // Released, because a finished term's report card that parents cannot
         // see is a half-finished demo.
-        await head.post(`/report-cards/${card.id}/release`);
-        reportCards += 1;
+        if (waiting) {
+          waitingCards += 1;
+        }
+        else {
+          await head.post(`/report-cards/${card.id}/release`);
+          releasedCards += 1;
+        }
       }
     }
   }
 
-  return { assessments, reportCards };
+  return { assessments, releasedCards, waitingCards };
 }

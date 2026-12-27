@@ -4,6 +4,8 @@ import type { AppDb } from "@/db";
 
 import { allocations, invoices, payments } from "@/db/schema";
 
+import { kes } from "./kes";
+
 /**
  * Applying money to bills — the act the payments table deliberately doesn't do.
  *
@@ -151,8 +153,8 @@ export async function recordAllocations(
 
   if (requestedTotalCents > unallocatedCents) {
     throw new AllocationRefusal(
-      `Allocating ${requestedTotalCents} cents would exceed this payment's `
-      + `unallocated ${unallocatedCents} cents`,
+      `Allocating ${kes(requestedTotalCents)} would exceed this payment's `
+      + `unallocated ${kes(unallocatedCents)}`,
       "amountCents",
     );
   }
@@ -246,8 +248,8 @@ export async function recordAllocations(
 
     if (appliedCents + requestedCents > invoice.totalCents) {
       throw new AllocationRefusal(
-        `Allocating ${requestedCents} cents would exceed this invoice's `
-        + `unsettled ${invoice.totalCents - appliedCents} cents`,
+        `Allocating ${kes(requestedCents)} would exceed this invoice's `
+        + `unsettled ${kes(invoice.totalCents - appliedCents)}`,
         "amountCents",
       );
     }

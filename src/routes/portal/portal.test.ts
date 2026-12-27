@@ -1,11 +1,11 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import type { TestUser } from "@/test/helpers";
 
 import app from "@/app";
 import db from "@/db";
-import { auditLog, enrollments, guardians, memberships, reportCards, studentGuardians, user } from "@/db/schema";
+import { auditLog, enrollments, guardians, invoiceLines, invoices, learningAreas, memberships, reportCards, schools, studentGuardians, termResults, user } from "@/db/schema";
 import { redis } from "@/lib/redis";
 import {
   addMembership,
@@ -384,7 +384,78 @@ describe("parent portal", () => {
       // The admission number IS the M-Pesa account reference (§5.3): a parent
       // paying from this screen cannot mistype it.
       expect(fees.payToAccount).toBe("2026/001");
-      expect(fees.invoices).toHaveLength(1);
+      // What it is for, so that a parent does not have to ask.
+      expect(fees.invoices).toMatchObject([{ termNumber: 1, year: 2026, lines: [{ description: "Tuition", amountCents: 1_500_000 }] }]);
+    });
+
+    it("says which M-Pesa number to pay to, this school's own or none", async () => {
+      const ctx = await seed("alpha");
+      await makeSchool({ subdomain: "beta" });
+      await db.update(schools).set({ mpesaShortcode: "600999" }).where(eq(schools.subdomain, "beta"));
+      const phone = nextPhone();
+      const { children: [mine] } = await ctx.family(phone, ["2026/001"]);
+      const parent = await guardianLogin(ctx.school.id, phone);
+      await post("/portal/claim", {}, jsonHeaders("alpha", parent));
+      const paybill = async () =>
+        (await (await app.request(`/portal/children/${mine.id}/fees`, { headers: tenantHeaders("alpha", parent) })).json()).payToPaybill;
+
+      expect(await paybill()).toBeNull();
+      await db.update(schools).set({ mpesaShortcode: "600123" }).where(eq(schools.id, ctx.school.id));
+      expect(await paybill()).toBe("600123");
+    });
+
+    it("shows a bill that adds up, while a charge is being added to it", async () => {
+      const ctx = await seed("alpha");
+      const phone = nextPhone();
+      const { children: [mine] } = await ctx.family(phone, ["2026/001"]);
+      const invoice = await makeInvoice(ctx.school, mine, { totalCents: 1_000_000 });
+      const parent = await guardianLogin(ctx.school.id, phone);
+      await post("/portal/claim", {}, jsonHeaders("alpha", parent));
+
+      let asked!: Promise<Response>;
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`LOCK TABLE invoice_lines IN ACCESS EXCLUSIVE MODE`);
+        asked = app.request(`/portal/children/${mine.id}/fees`, { headers: tenantHeaders("alpha", parent) }) as Promise<Response>;
+        expect(await waitForBlockedBackend(await backendPid(tx))).toBe(true);
+        await tx.insert(invoiceLines).values({ schoolId: ctx.school.id, invoiceId: invoice.id, description: "Transport", amountCents: 500_000 });
+        await tx.update(invoices).set({ totalCents: 1_500_000 }).where(eq(invoices.id, invoice.id));
+      });
+
+      const [bill] = (await (await asked).json()).invoices;
+      expect(bill.totalCents).toBe(1_500_000);
+      expect(bill.lines).toHaveLength(2);
+    });
+
+    it("gives a position only where the school publishes them", async () => {
+      const ctx = await seed("alpha");
+      const phone = nextPhone();
+      const { children: [mine] } = await ctx.family(phone, ["2026/001"]);
+      const parent = await guardianLogin(ctx.school.id, phone);
+      await post("/portal/claim", {}, jsonHeaders("alpha", parent));
+      const [placement] = await db.select().from(enrollments).where(eq(enrollments.studentId, mine.id));
+      const [maths] = await db.insert(learningAreas)
+        .values({ schoolId: ctx.school.id, name: "Mathematics", sequence: 1 })
+        .returning();
+      await db.insert(termResults).values({
+        schoolId: ctx.school.id,
+        enrollmentId: placement.id,
+        termId: ctx.school.terms[0].id,
+        learningAreaId: maths.id,
+        meanScore: "64.00",
+        streamPosition: 9,
+        gradePosition: 17,
+        outOf: 28,
+        levelReduction: "mode_ties_low",
+      });
+      const seen = async () => (await (await app.request(
+        `/portal/children/${mine.id}/results`,
+        { headers: tenantHeaders("alpha", parent) },
+      )).json())[0].learningAreas[0];
+
+      expect(await seen()).toMatchObject({ meanScore: 64, streamPosition: 9, outOf: 28 });
+
+      await db.update(schools).set({ showsPositions: false }).where(eq(schools.id, ctx.school.id));
+      expect(await seen()).toMatchObject({ meanScore: 64, streamPosition: null, outOf: null });
     });
 
     it("refuses a staff member without a guardian membership", async () => {
@@ -421,6 +492,8 @@ describe("parent portal", () => {
             levelReduction: "lowest",
             learningAreas: [],
           },
+          attendancePresent: 58,
+          attendanceTotal: 62,
           finalisedAt: new Date(),
           releasedAt,
         }).returning();
@@ -433,6 +506,8 @@ describe("parent portal", () => {
       const theirCard = await cardFor(theirs.id, new Date());
 
       const open = (path: string) => app.request(`/portal/children/${path}`, { headers: tenantHeaders("alpha", parent) });
+      expect(await (await open(`${mine.id}/report-cards`)).json())
+        .toMatchObject([{ id: released, attendancePresent: 58, attendanceTotal: 62 }]);
       for (const path of [`${mine.id}/payments/${receipt.id}/receipt`, `${mine.id}/report-cards/${released}/pdf`]) {
         const res = await open(path);
         expect(res.status).toBe(200);

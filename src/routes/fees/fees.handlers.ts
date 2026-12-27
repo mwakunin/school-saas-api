@@ -30,6 +30,7 @@ import {
   recomputeInvoiceTotal,
 } from "@/lib/balances";
 import { isForeignKeyViolation, isUniqueViolation } from "@/lib/db-errors";
+import { kes } from "@/lib/kes";
 import { releaseReversedTransaction } from "@/lib/mpesa-matching";
 import { sendPdf } from "@/lib/pdf";
 import { receiptDocument } from "@/lib/printed-documents";
@@ -289,7 +290,7 @@ export const addItem: TenantRouteHandler<AddItemRoute> = async (c) => {
     db,
     { schoolId: c.var.school.id, actorId: c.var.user!.id },
     id,
-    `Added the fee ${body.name} at ${body.amountCents} cents`,
+    `Added the fee ${body.name} at ${kes(body.amountCents)}`,
     { change: "added", after: feeFacts(added) },
   );
 
@@ -327,7 +328,7 @@ export const updateItem: TenantRouteHandler<UpdateItemRoute> = async (c) => {
     db,
     { schoolId: c.var.school.id, actorId: c.var.user!.id },
     before.feeStructureId,
-    `Changed the fee ${before.name} from ${before.amountCents} to ${after.amountCents} cents`,
+    `Changed the fee ${before.name} from ${kes(before.amountCents)} to ${kes(after.amountCents)}`,
     { change: "updated", before: feeFacts(before), after: feeFacts(after) },
   );
 
@@ -354,7 +355,7 @@ export const removeItem: TenantRouteHandler<RemoveItemRoute> = async (c) => {
     db,
     { schoolId: c.var.school.id, actorId: c.var.user!.id },
     removed.feeStructureId,
-    `Removed the fee ${removed.name} of ${removed.amountCents} cents`,
+    `Removed the fee ${removed.name} of ${kes(removed.amountCents)}`,
     { change: "removed", before: feeFacts(removed) },
   );
 
@@ -570,7 +571,7 @@ export const generate: TenantRouteHandler<GenerateRoute> = async (c) => {
         action: "invoices.generated",
         entityType: "term",
         entityId: body.termId,
-        summary: `Invoiced ${toBill.length} pupils for ${totalBilledCents} cents`,
+        summary: `Invoiced ${toBill.length} pupils for ${kes(totalBilledCents)}`,
         detail: {
           created: toBill.length,
           totalBilledCents,
@@ -741,8 +742,8 @@ export const addLine: TenantRouteHandler<AddLineRoute> = async (c) => {
       entityType: "invoice",
       entityId: id,
       summary: body.amountCents < 0
-        ? `Took ${-body.amountCents} cents off an invoice: ${body.description}`
-        : `Added ${body.amountCents} cents to an invoice: ${body.description}`,
+        ? `Took ${kes(-body.amountCents)} off an invoice: ${body.description}`
+        : `Added ${kes(body.amountCents)} to an invoice: ${body.description}`,
       detail: {
         studentId: invoice.studentId,
         description: body.description,
@@ -762,7 +763,7 @@ export const voidInvoice: TenantRouteHandler<VoidInvoiceRoute> = async (c) => {
   const db = c.var.db;
 
   const [invoice] = await db
-    .select({ voidedAt: invoices.voidedAt })
+    .select({ studentId: invoices.studentId, voidedAt: invoices.voidedAt })
     .from(invoices)
     .where(eq(invoices.id, id));
 
@@ -793,7 +794,7 @@ export const voidInvoice: TenantRouteHandler<VoidInvoiceRoute> = async (c) => {
     entityType: "invoice",
     entityId: id,
     summary: `Voided an invoice: ${reason}`,
-    detail: { reason },
+    detail: { studentId: invoice.studentId, reason },
   });
 
   return c.json((await invoiceDetail(db, id))!, HttpStatusCodes.OK);
@@ -882,7 +883,7 @@ export const recordPayment: TenantRouteHandler<RecordPaymentRoute> = async (c) =
       action: "payment.recorded",
       entityType: "payment",
       entityId: created.id,
-      summary: `Recorded ${body.method} payment of ${body.amountCents} cents`,
+      summary: `Recorded ${body.method} payment of ${kes(body.amountCents)}`,
       detail: { studentId: body.studentId },
     });
 
@@ -1026,7 +1027,7 @@ export const reversePayment: TenantRouteHandler<ReversePaymentRoute> = async (c)
       action: "payment.reversed",
       entityType: "payment",
       entityId: row.id,
-      summary: `Reversed a payment of ${row.amountCents} cents: ${reason}`,
+      summary: `Reversed a payment of ${kes(row.amountCents)}: ${reason}`,
       detail: {
         studentId: row.studentId,
         reason,

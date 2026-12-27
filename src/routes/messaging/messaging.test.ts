@@ -258,6 +258,30 @@ describe("messaging", () => {
       expect(sentSms.map(m => m.to)).not.toContain("+254720999999");
     });
 
+    it("tells nobody about fees who was recorded as not getting the bills", async () => {
+      const ctx = await seed("alpha");
+      const [first, second] = ctx.pupils;
+      const [aunt] = await db
+        .insert(guardians)
+        .values({ schoolId: ctx.school.id, name: "Aunt", phone: "+254720888888" })
+        .returning();
+      // The aunt is the first to call, and the father pays.
+      await db.update(studentGuardians).set({ isPrimary: false }).where(eq(studentGuardians.studentId, first.student.id));
+      await db.insert(studentGuardians).values({
+        schoolId: ctx.school.id,
+        studentId: first.student.id,
+        guardianId: aunt.id,
+        isPrimary: true,
+        receivesInvoices: false,
+      });
+      await db.update(studentGuardians).set({ receivesInvoices: false }).where(eq(studentGuardians.studentId, second.student.id));
+
+      const result = await sendReminders(ctx, { minBalanceCents: 0 });
+
+      expect(sentSms.map(m => m.to)).toEqual([first.guardian.phone]);
+      expect(result.skipped).toContainEqual({ admissionNumber: "2026/002", reason: "no_guardian" });
+    });
+
     it("skips families below the threshold", async () => {
       const ctx = await seed("alpha");
       await makeInvoice(ctx.school, ctx.pupils[0].student, { totalCents: 1_500_000 });

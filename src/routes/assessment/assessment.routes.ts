@@ -21,6 +21,7 @@ import {
   issueCertificateSchema,
   listAssessmentsQuerySchema,
   listCertificatesQuerySchema,
+  listReportCardsQuerySchema,
   meritListEntrySchema,
   meritListQuerySchema,
   printableReportCardSchema,
@@ -30,6 +31,8 @@ import {
   termResultSchema,
   transitionCertificateDetailSchema,
   transitionCertificateSchema,
+  updateAssessmentSchema,
+  updateReportCardSchema,
 } from "./assessment.schemas";
 
 const tags = ["Assessment"];
@@ -88,6 +91,33 @@ export const getAssessment = createRoute({
   request: { params: IdUUIDParamsSchema },
   responses: {
     [HttpStatusCodes.OK]: jsonContent(assessmentDetailSchema, "The assessment"),
+    ...errorResponses,
+  },
+});
+
+export const updateAssessment = createRoute({
+  tags,
+  method: "patch",
+  path: "/assessments/{id}",
+  summary: "Correct how an assessment was set up",
+  description:
+    "Its name, kind, total, weight and day, while parents cannot see it yet. "
+    + "The total cannot go below a mark already entered.",
+  middleware: [teaching],
+  request: {
+    params: IdUUIDParamsSchema,
+    body: jsonContentRequired(updateAssessmentSchema, "What changes"),
+  },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(assessmentDetailSchema, "The assessment"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(
+      notFoundSchema,
+      "The assessment is published; unpublish it before changing it",
+    ),
+    [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
+      createErrorSchema(updateAssessmentSchema),
+      "Validation error, or a total the marks already entered do not fit",
+    ),
     ...errorResponses,
   },
 });
@@ -228,6 +258,32 @@ export const finaliseReportCard = createRoute({
   },
 });
 
+export const updateReportCard = createRoute({
+  tags,
+  method: "patch",
+  path: "/report-cards/{id}",
+  summary: "Write the comments and attendance on a report card",
+  description:
+    "Until it is released. The results on it are frozen already and stay so; "
+    + "these are what people write on it afterwards. A class teacher writes on "
+    + "their own class's cards, and only an administrator writes the head's "
+    + "comment.",
+  middleware: [teaching],
+  request: {
+    params: IdUUIDParamsSchema,
+    body: jsonContentRequired(updateReportCardSchema, "What to change"),
+  },
+  responses: {
+    [HttpStatusCodes.OK]: jsonContent(reportCardSchema, "As it is now"),
+    [HttpStatusCodes.CONFLICT]: jsonContent(notFoundSchema, "Released already"),
+    [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
+      createErrorSchema(updateReportCardSchema),
+      "Validation error",
+    ),
+    ...errorResponses,
+  },
+});
+
 export const releaseReportCard = createRoute({
   tags,
   method: "post",
@@ -272,18 +328,27 @@ export const getReportCardPdf = createRoute({
   },
 });
 
+export const getClassReportCardsPdf = createRoute({
+  tags,
+  method: "get",
+  path: "/report-cards/pdf",
+  summary: "Print a class's report cards",
+  description: "Every card made for the class in one document, by family name, each on its own pages.",
+  middleware: [anyStaff],
+  request: { query: z.object({ termId: z.uuid(), streamId: z.uuid() }) },
+  responses: {
+    [HttpStatusCodes.OK]: pdfContent("The report cards, each with its QR"),
+    ...errorResponses,
+  },
+});
+
 export const listReportCards = createRoute({
   tags,
   method: "get",
   path: "/report-cards",
   summary: "Report cards for a term",
   middleware: [anyStaff],
-  request: {
-    query: z.object({
-      termId: z.uuid(),
-      releasedOnly: z.stringbool().default(false),
-    }),
-  },
+  request: { query: listReportCardsQuerySchema },
   responses: {
     [HttpStatusCodes.OK]: jsonContent(z.array(reportCardSchema), "Report cards"),
     ...errorResponses,
@@ -398,6 +463,7 @@ export const getCertificatePdf = createRoute({
 
 export type ListAssessmentsRoute = typeof listAssessments;
 export type MeritListRoute = typeof meritList;
+export type UpdateAssessmentRoute = typeof updateAssessment;
 export type IssueCertificateRoute = typeof issueCertificate;
 export type ListCertificatesRoute = typeof listCertificates;
 export type GetCertificateRoute = typeof getCertificate;
@@ -410,7 +476,9 @@ export type UnpublishAssessmentRoute = typeof unpublishAssessment;
 export type ComputeResultsRoute = typeof computeResults;
 export type ListTermResultsRoute = typeof listTermResults;
 export type FinaliseReportCardRoute = typeof finaliseReportCard;
+export type UpdateReportCardRoute = typeof updateReportCard;
 export type ReleaseReportCardRoute = typeof releaseReportCard;
 export type GetReportCardRoute = typeof getReportCard;
 export type GetReportCardPdfRoute = typeof getReportCardPdf;
+export type GetClassReportCardsPdfRoute = typeof getClassReportCardsPdf;
 export type ListReportCardsRoute = typeof listReportCards;

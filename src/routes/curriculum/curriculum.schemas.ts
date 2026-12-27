@@ -60,6 +60,14 @@ export const createCompetencySchema = toZodV4SchemaTyped(
   }),
 );
 
+export const updateCompetencySchema = toZodV4SchemaTyped(
+  z.object({
+    code: z.string().max(20).nullable().optional(),
+    title: z.string().min(1).max(300).optional(),
+    sequence: z.number().int().min(0).max(9999).optional(),
+  }).refine(v => Object.keys(v).length > 0, { message: "No updates provided" }),
+);
+
 export const seedCurriculumSchema = toZodV4SchemaTyped(
   z.object({
     /**

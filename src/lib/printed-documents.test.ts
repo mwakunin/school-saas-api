@@ -1,4 +1,4 @@
-import type { Content } from "pdfmake/interfaces";
+import type { Content, ContentSection, ContextPageSize, DynamicContent } from "pdfmake/interfaces";
 
 import { eq, sql } from "drizzle-orm";
 import pdfmake from "pdfmake";
@@ -83,7 +83,7 @@ async function setup() {
   return { school, student, placement };
 }
 
-async function makeCard(ctx: Awaited<ReturnType<typeof setup>>, overrides: Partial<ReportCardSnapshot> = {}) {
+async function makeCard(ctx: Awaited<ReturnType<typeof setup>>, overrides: Partial<ReportCardSnapshot> = {}, releasedAt: Date | null = new Date()) {
   const [card] = await db.insert(reportCards).values({
     schoolId: ctx.school.id,
     enrollmentId: ctx.placement.id,
@@ -93,6 +93,7 @@ async function makeCard(ctx: Awaited<ReturnType<typeof setup>>, overrides: Parti
     attendancePresent: 58,
     attendanceTotal: 62,
     finalisedAt: new Date(),
+    releasedAt,
     verificationCode: "abcdefghijklmnopqrstuvwxyzA",
   }).returning();
   return card;
@@ -165,6 +166,13 @@ describe("printed documents", () => {
       expect(footer(await draw(reportCardDocument, card))).toMatchObject({
         columns: [{ qr: expect.stringContaining(url) }, { stack: [{}, { text: expect.stringContaining(url) }] }, { text: "Page 1 of 2" }],
       });
+    });
+
+    it("says it is not released yet, and carries no code until it is", async () => {
+      const doc = await draw(reportCardDocument, await makeCard(await setup(), {}, null));
+      expect(doc.definition.watermark).toMatchObject({ text: "NOT RELEASED" });
+      expect(page(doc)).toContain("The school has not released this report card yet. Its comments and attendance can still change.");
+      expect(footer(doc)).toMatchObject({ columns: [{ text: "" }, { text: "Page 1 of 2" }] });
     });
 
     it("says whose it is on every page after the first", async () => {
@@ -294,6 +302,63 @@ describe("printed documents", () => {
       expect((await open(path, outsider, "beta")).status, path).toBe(404);
     }
     expect((await open(paths.receipt, teacher)).status).toBe(403);
+  });
+
+  it("prints a class's report cards together, each numbered for itself", async () => {
+    const ctx = await setup();
+    const strands = Array.from({ length: 90 }, (_, i) => ({ title: `Strand ${i}`, code: null, level: "meeting" as const }));
+    // Long enough for a second page.
+    await makeCard(ctx, { learningAreas: [{ ...cardSnapshot.learningAreas[0], competencies: strands }] });
+    const abel = await makeStudent(ctx.school, "2026/119", { streamId: ctx.placement.streamId, givenName: "Abel", familyName: "Abdi" });
+    const [placed] = await db.select().from(enrollments).where(eq(enrollments.studentId, abel.id));
+    await db.insert(reportCards).values({
+      schoolId: ctx.school.id,
+      enrollmentId: placed.id,
+      termId: ctx.school.terms[0].id,
+      snapshot: { ...cardSnapshot, student: { id: abel.id, admissionNumber: "2026/119", name: "Abel Abdi" } },
+      finalisedAt: new Date(),
+      verificationCode: "bbcdefghijklmnopqrstuvwxyzB",
+    });
+
+    const createPdf = pdfmake.createPdf.bind(pdfmake);
+    const drawn: string[] = [];
+    vi.spyOn(pdfmake, "createPdf").mockImplementation((definition) => {
+      const sections = (definition.content as ContentSection[]).map(({ header, footer, ...rest }) => ({
+        ...rest,
+        header: (page: number, of: number, size: ContextPageSize) => {
+          const part = (header as DynamicContent)(page, of, size);
+          drawn.push(...textOf(part).map(text => `top of ${page}: ${text}`));
+          return part;
+        },
+        footer: (page: number, of: number, size: ContextPageSize) => {
+          const part = (footer as DynamicContent)(page, of, size);
+          drawn.push(...textOf(part).filter(text => text.startsWith("Page")).map(text => `foot of ${page}: ${text}`));
+          return part;
+        },
+      }));
+      return createPdf({ ...definition, content: sections });
+    });
+
+    const teacher = await signInAt(ctx.school.id, "teacher");
+    const open = (streamId: string) =>
+      app.request(`/report-cards/pdf?termId=${ctx.school.terms[0].id}&streamId=${streamId}`, { headers: tenantHeaders("alpha", teacher) });
+    const res = await open(ctx.placement.streamId);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-disposition")).toContain("Report-cards-Grade-4-Blue-Term-1");
+    expect((await res.text()).slice(0, 5)).toBe("%PDF-");
+
+    // By family name, and the second child's pages start again from one.
+    const last = drawn.slice(drawn.findLastIndex(line => line.startsWith("top of")));
+    expect(last).toEqual([
+      expect.stringMatching(/^top of 4: .*Wanjirũ/),
+      "foot of 1: Page 1 of 1",
+      "foot of 2: Page 1 of 3",
+      "foot of 3: Page 2 of 3",
+      "foot of 4: Page 3 of 3",
+    ]);
+
+    const green = await makeStream(ctx.school, 6, "Green");
+    expect((await open(green.id)).status).toBe(404);
   });
 
   describe("drawing the page", () => {

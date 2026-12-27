@@ -10,6 +10,7 @@ import { termForDay, termsForYear } from "@/lib/academic-spine";
 import { isUniqueViolation, pgConstraintName } from "@/lib/db-errors";
 import {
   makeSchool,
+  makeStream,
   resetDb,
   signInAt,
   tenantHeaders,
@@ -49,6 +50,43 @@ describe("academic spine", () => {
       expect(JSON.parse(text)).toMatchObject({ subdomain: "alpha", mpesaShortcode: "600638" });
       expect(text).not.toContain("callback-token-of-alpha");
       expect(text).not.toContain("sealed-credentials-of-alpha");
+    });
+  });
+
+  describe("the school's own details", () => {
+    it("lets the head change what is printed about the school, and nothing else", async () => {
+      const alpha = await makeSchool({ subdomain: "alpha" });
+      const headers = jsonHeaders("alpha", await signInAt(alpha.id, "admin"));
+
+      const res = await app.request("/school", {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ name: " Alpha Academy ", phone: "0712 000 000", county: "", showsPositions: false, subdomain: "taken", status: "suspended" }),
+      });
+
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(JSON.parse(text)).toMatchObject({
+        name: "Alpha Academy",
+        phone: "0712 000 000",
+        county: null,
+        showsPositions: false,
+        subdomain: "alpha",
+        status: "active",
+      });
+      expect(text).not.toContain("mpesaC");
+    });
+
+    it("leaves other schools alone, and refuses anyone but the head", async () => {
+      const alpha = await makeSchool({ subdomain: "alpha" });
+      const beta = await makeSchool({ subdomain: "beta" });
+      const change = { method: "PATCH", body: JSON.stringify({ name: "Renamed" }) };
+
+      expect((await app.request("/school", { ...change, headers: jsonHeaders("alpha", await signInAt(alpha.id, "bursar")) })).status).toBe(403);
+      expect((await app.request("/school", { ...change, headers: jsonHeaders("alpha", await signInAt(alpha.id, "admin")) })).status).toBe(200);
+
+      const [other] = await db.select({ name: schools.name }).from(schools).where(eq(schools.id, beta.id));
+      expect(other.name).toBe(beta.name);
     });
   });
 
@@ -165,6 +203,33 @@ describe("academic spine", () => {
       expect(rows.filter(t => t.isCurrent).map(t => t.number)).toEqual([2]);
     });
 
+    it("takes the year along when the school moves to a term of another one", async () => {
+      const alpha = await makeSchool({ subdomain: "alpha", year: 2026 });
+      const beta = await makeSchool({ subdomain: "beta", year: 2026 });
+      const headers = jsonHeaders("alpha", await signInAt(alpha.id, "admin"));
+      const current = async () => (await db.select().from(academicYears).where(and(eq(academicYears.schoolId, alpha.id), eq(academicYears.isCurrent, true)))).map(y => y.year);
+      const move = (id: string, body: object) => app.request(`/terms/${id}`, { method: "PATCH", headers, body: JSON.stringify(body) });
+      const add = async (academicYearId: string, number: number, isCurrent: boolean) => {
+        const res = await app.request("/terms", { method: "POST", headers, body: JSON.stringify({ academicYearId, number, startsOn: `2027-0${number}-04`, endsOn: `2027-0${number}-28`, isCurrent }) });
+        expect(res.status).toBe(201);
+        return await res.json() as { id: string };
+      };
+
+      const next = await (await app.request("/academic-years", { method: "POST", headers, body: JSON.stringify({ year: 2027 }) })).json() as { id: string };
+      const first = await add(next.id, 1, false);
+      expect((await move(first.id, { endsOn: "2027-01-29" })).status).toBe(200);
+      expect((await move(beta.terms[0].id, { isCurrent: true })).status).toBe(404);
+      expect(await current()).toEqual([2026]);
+
+      expect((await move(first.id, { isCurrent: true })).status).toBe(200);
+      expect(await current()).toEqual([2027]);
+      expect((await move(alpha.terms[2].id, { isCurrent: true })).status).toBe(200);
+      expect(await current()).toEqual([2026]);
+
+      await add(next.id, 2, true);
+      expect(await current()).toEqual([2027]);
+    });
+
     it("403s a teacher trying to move a term", async () => {
       const alpha = await makeSchool({ subdomain: "alpha" });
       const teacher = await signInAt(alpha.id, "teacher");
@@ -268,6 +333,55 @@ describe("academic spine", () => {
       expect(await list.json()).toHaveLength(2);
     });
 
+    it("renames a class and changes its teacher", async () => {
+      const alpha = await makeSchool({ subdomain: "alpha" });
+      const headers = jsonHeaders("alpha", await signInAt(alpha.id, "admin"));
+      const teacher = await signInAt(alpha.id, "teacher");
+      const stream = await makeStream(alpha, 4, "Bleu");
+      const change = (body: object) => app.request(`/streams/${stream.id}`, { method: "PATCH", headers, body: JSON.stringify(body) });
+
+      const renamed = await change({ name: "Blue", classTeacherId: teacher.id });
+      expect(renamed.status).toBe(200);
+      expect(await renamed.json()).toMatchObject({ name: "Blue", classTeacherId: teacher.id, gradeLevel: { name: "Grade 4" } });
+
+      expect(await (await change({ classTeacherId: null })).json()).toMatchObject({ name: "Blue", classTeacherId: null });
+
+      await makeStream(alpha, 4, "Red");
+      expect((await change({ name: "Red" })).status).toBe(409);
+    });
+
+    // `user` belongs to every school, so the foreign key alone accepts these.
+    it("refuses a class teacher who does not work at the school, or is nobody", async () => {
+      const alpha = await makeSchool({ subdomain: "alpha" });
+      const beta = await makeSchool({ subdomain: "beta" });
+      const headers = jsonHeaders("alpha", await signInAt(alpha.id, "admin"));
+      const stream = await makeStream(alpha, 4, "Blue");
+
+      for (const stranger of [await signInAt(beta.id, "teacher"), await signInAt(alpha.id, "guardian"), { id: "" }]) {
+        const moved = await app.request(`/streams/${stream.id}`, { method: "PATCH", headers, body: JSON.stringify({ classTeacherId: stranger.id }) });
+        const made = await app.request("/streams", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ gradeLevelId: stream.gradeLevelId, academicYearId: alpha.academicYear.id, name: "Red", classTeacherId: stranger.id }),
+        });
+        expect([moved.status, made.status]).toEqual([422, 422]);
+      }
+    });
+
+    it("404s a class of another school", async () => {
+      const alpha = await makeSchool({ subdomain: "alpha" });
+      const beta = await makeSchool({ subdomain: "beta" });
+      const stream = await makeStream(beta, 4, "Blue");
+
+      const res = await app.request(`/streams/${stream.id}`, {
+        method: "PATCH",
+        headers: jsonHeaders("alpha", await signInAt(alpha.id, "admin")),
+        body: JSON.stringify({ name: "Taken" }),
+      });
+
+      expect(res.status).toBe(404);
+    });
+
     it("lists streams in grade order", async () => {
       const alpha = await makeSchool({ subdomain: "alpha" });
       const admin = await signInAt(alpha.id, "admin");
@@ -325,6 +439,23 @@ describe("academic spine", () => {
       })).json() as Array<{ year: number; isCurrent: boolean }>;
 
       expect(list.filter(y => y.isCurrent).map(y => y.year)).toEqual([2027]);
+    });
+
+    it("moves to a year that was set up beforehand, and stays put for a wrong id", async () => {
+      const alpha = await makeSchool({ subdomain: "alpha", year: 2026 });
+      const beta = await makeSchool({ subdomain: "beta", year: 2026 });
+      const headers = jsonHeaders("alpha", await signInAt(alpha.id, "admin"));
+      const current = async () => (await db.select().from(academicYears).where(and(eq(academicYears.schoolId, alpha.id), eq(academicYears.isCurrent, true)))).map(y => y.year);
+      const move = (id: string) => app.request(`/academic-years/${id}`, { method: "PATCH", headers, body: JSON.stringify({ isCurrent: true }) });
+
+      const next = await (await app.request("/academic-years", { method: "POST", headers, body: JSON.stringify({ year: 2027 }) })).json() as { id: string };
+      expect(await current()).toEqual([2026]);
+
+      expect((await move(beta.academicYear.id)).status).toBe(404);
+      expect(await current()).toEqual([2026]);
+
+      expect((await move(next.id)).status).toBe(200);
+      expect(await current()).toEqual([2027]);
     });
   });
 

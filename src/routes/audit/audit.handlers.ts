@@ -1,9 +1,10 @@
-import { and, count, desc, eq } from "drizzle-orm";
+import { and, count, desc, eq, inArray } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 
+import type { AppDb } from "@/db";
 import type { TenantRouteHandler } from "@/lib/types";
 
-import { auditLog, user } from "@/db/schema";
+import { auditLog, enrollments, students, user } from "@/db/schema";
 
 import type { ListAuditRoute } from "./audit.routes";
 
@@ -62,5 +63,46 @@ export const listAudit: TenantRouteHandler<ListAuditRoute> = async (c) => {
     .limit(query.limit)
     .offset(query.offset);
 
-  return c.json({ entries, total }, HttpStatusCodes.OK);
+  const pupilOf = await pupilsIn(db, entries.map(entry => entry.detail));
+
+  return c.json(
+    { entries: entries.map(entry => ({ ...entry, pupil: pupilOf(entry.detail) })), total },
+    HttpStatusCodes.OK,
+  );
 };
+
+/**
+ * Whom each entry is about, from the ids its detail holds.
+ *
+ * "Reversed a payment of KES 15,000" sends a head to look the payment up.
+ * The name is read now rather than written into the entry, so it is the one on
+ * the register today.
+ */
+async function pupilsIn(db: AppDb, details: unknown[]) {
+  const idsAt = (key: "studentId" | "enrollmentId") => [...new Set(details.flatMap(detail => idAt(detail, key) ?? []))];
+  const pupil = {
+    id: students.id,
+    admissionNumber: students.admissionNumber,
+    givenName: students.givenName,
+    familyName: students.familyName,
+  };
+
+  const direct = await db.select(pupil).from(students).where(inArray(students.id, idsAt("studentId")));
+  const enrolled = await db
+    .select({ enrollmentId: enrollments.id, ...pupil })
+    .from(enrollments)
+    .innerJoin(students, eq(enrollments.studentId, students.id))
+    .where(inArray(enrollments.id, idsAt("enrollmentId")));
+
+  const found = new Map([
+    ...direct.map(row => [row.id, row] as const),
+    ...enrolled.map(row => [row.enrollmentId, row] as const),
+  ].map(([id, row]) => [id, { id: row.id, name: `${row.givenName} ${row.familyName}`, admissionNumber: row.admissionNumber }]));
+
+  return (detail: unknown) => found.get(idAt(detail, "studentId") ?? idAt(detail, "enrollmentId") ?? "") ?? null;
+}
+
+function idAt(detail: unknown, key: string): string | null {
+  const value = (detail as Record<string, unknown> | null)?.[key];
+  return typeof value === "string" ? value : null;
+}

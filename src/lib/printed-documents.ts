@@ -24,7 +24,8 @@ import type { SchoolHeading } from "./printed-page";
 
 import { balanceFor } from "./balances";
 import { businessDay, printedDay, todayInBusinessZone } from "./dates";
-import { printedPage, remark, signatures, table } from "./printed-page";
+import { kes } from "./kes";
+import { boundPages, printedPage, remark, signatures, table } from "./printed-page";
 
 /**
  * What each document says on paper.
@@ -62,7 +63,6 @@ const levelRule = (rule: LevelReduction): Content => ({ text: LEVEL_RULES[rule],
 const NOTHING = "–";
 const level = (value: PerformanceLevel | null) => (value ? LEVELS[value] : NOTHING);
 const mark = (value: number | null) => (value === null ? NOTHING : String(value));
-const kes = (cents: number) => `KES ${(cents / 100).toLocaleString("en-US")}`;
 
 export async function reportCardDocument(db: AppDb, card: typeof reportCards.$inferSelect): Promise<PrintedDocument> {
   const snapshot = card.snapshot as ReportCardSnapshot;
@@ -102,8 +102,29 @@ export async function reportCardDocument(db: AppDb, card: typeof reportCards.$in
         ...remark("Head teacher's comment", card.headComment),
         signatures("Class teacher", "Head teacher"),
       ],
-      verificationCode: card.verificationCode,
+      // The code would vouch for comments that can still change.
+      verificationCode: card.releasedAt && card.verificationCode,
+      invalid: card.releasedAt
+        ? undefined
+        : {
+            stamp: "NOT RELEASED",
+            reason: "The school has not released this report card yet. Its comments and attendance can still change.",
+          },
     }),
+  };
+}
+
+/** A class's cards in one document, in the order given. */
+export async function classReportCardsDocument(db: AppDb, cards: (typeof reportCards.$inferSelect)[]): Promise<PrintedDocument> {
+  const documents: PrintedDocument[] = [];
+  for (const card of cards)
+    documents.push(await reportCardDocument(db, card));
+
+  const [{ class: { gradeLevelName, streamName } }] = cards.map(card => card.snapshot as ReportCardSnapshot);
+  const title = `Report cards, ${gradeLevelName} ${streamName}, ${await termName(db, cards[0].termId)}`;
+  return {
+    fileName: title,
+    definition: boundPages(title, documents.map(document => document.definition)),
   };
 }
 
@@ -168,7 +189,7 @@ export async function receiptDocument(db: AppDb, { id }: { id: string }): Promis
       ],
       body: standing,
       verificationCode: payment.verificationCode,
-      withdrawn: payment.reversedAt
+      invalid: payment.reversedAt
         ? {
             stamp: "REVERSED",
             reason: `This payment was reversed on ${printedDay(businessDay(payment.reversedAt))} and no longer counts. ${payment.reversalReason}`,

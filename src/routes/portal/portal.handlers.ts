@@ -10,11 +10,13 @@ import {
   enrollments,
   gradeLevels,
   guardians,
+  invoiceLines,
   invoices,
   learningAreas,
   memberships,
   payments,
   reportCards,
+  schools,
   streams,
   studentGuardians,
   students,
@@ -314,11 +316,14 @@ export const childResults: TenantRouteHandler<ChildResultsRoute> = async (c) => 
       name: learningAreas.name,
       meanScore: termResults.meanScore,
       overallLevel: termResults.overallLevel,
-      streamPosition: termResults.streamPosition,
-      outOf: termResults.outOf,
+      // Ranked for every school when results are worked out. One that does not
+      // publish positions must not have them reach a parent this way either.
+      streamPosition: sql<number | null>`case when ${schools.showsPositions} then ${termResults.streamPosition} end`,
+      outOf: sql<number | null>`case when ${schools.showsPositions} then ${termResults.outOf} end`,
       sequence: learningAreas.sequence,
     })
     .from(termResults)
+    .innerJoin(schools, eq(termResults.schoolId, schools.id))
     .innerJoin(enrollments, eq(termResults.enrollmentId, enrollments.id))
     .innerJoin(terms, eq(termResults.termId, terms.id))
     .innerJoin(academicYears, eq(terms.academicYearId, academicYears.id))
@@ -375,6 +380,8 @@ export const childReportCards: TenantRouteHandler<ChildReportCardsRoute> = async
       snapshot: reportCards.snapshot,
       classTeacherComment: reportCards.classTeacherComment,
       headComment: reportCards.headComment,
+      attendancePresent: reportCards.attendancePresent,
+      attendanceTotal: reportCards.attendanceTotal,
       verificationCode: reportCards.verificationCode,
     })
     .from(reportCards)
@@ -388,16 +395,11 @@ export const childReportCards: TenantRouteHandler<ChildReportCardsRoute> = async
     .orderBy(desc(reportCards.releasedAt));
 
   return c.json(
-    rows.map(row => ({
-      id: row.id,
-      termId: row.termId,
+    rows.map(({ verificationCode, ...row }) => ({
+      ...row,
       releasedAt: row.releasedAt!.toISOString(),
       snapshot: row.snapshot as Record<string, unknown>,
-      classTeacherComment: row.classTeacherComment,
-      headComment: row.headComment,
-      verificationUrl: row.verificationCode
-        ? verificationUrlFor(row.verificationCode)
-        : null,
+      verificationUrl: verificationCode ? verificationUrlFor(verificationCode) : null,
     })),
     HttpStatusCodes.OK,
   );
@@ -416,11 +418,23 @@ export const childFees: TenantRouteHandler<ChildFeesRoute> = async (c) => {
   const balances = await balancesFor(db, [id]);
   const balance = balances.get(id);
 
+  // The lines come in the same statement as the total they add up to. Read
+  // apart, a charge added in between would show beside the total before it.
   const billed = await db
-    .select()
+    .select({
+      invoice: invoices,
+      termNumber: terms.number,
+      year: academicYears.year,
+      line: { description: invoiceLines.description, amountCents: invoiceLines.amountCents },
+    })
     .from(invoices)
+    .innerJoin(terms, eq(invoices.termId, terms.id))
+    .innerJoin(academicYears, eq(terms.academicYearId, academicYears.id))
+    .leftJoin(invoiceLines, eq(invoiceLines.invoiceId, invoices.id))
     .where(eq(invoices.studentId, id))
     .orderBy(desc(invoices.issuedOn));
+
+  const bills = new Map(billed.map(row => [row.invoice.id, row]));
 
   const received = await db
     .select()
@@ -428,17 +442,24 @@ export const childFees: TenantRouteHandler<ChildFeesRoute> = async (c) => {
     .where(eq(payments.studentId, id))
     .orderBy(desc(payments.receivedAt));
 
+  // One row: the policy on `schools` is `id = app_current_school()`.
+  const [school] = await db.select({ paybill: schools.mpesaShortcode }).from(schools).limit(1);
+
   return c.json({
     balanceCents: balance?.balanceCents ?? 0,
     billedCents: balance?.billedCents ?? 0,
     paidCents: balance?.paidCents ?? 0,
+    payToPaybill: school.paybill,
     // The admission number IS the M-Pesa account reference (§5.3). Showing it
     // beside the balance is the cheapest thing we can do about the unmatched
     // queue: most of what lands there is a reference typed from memory.
     payToAccount: child.admissionNumber,
-    invoices: billed.map(i => ({
+    invoices: [...bills.values()].map(({ invoice: i, termNumber, year }) => ({
       id: i.id,
       termId: i.termId,
+      termNumber,
+      year,
+      lines: billed.flatMap(({ invoice, line }) => invoice.id === i.id && line ? [line] : []),
       totalCents: i.totalCents,
       issuedOn: i.issuedOn,
       dueOn: i.dueOn,

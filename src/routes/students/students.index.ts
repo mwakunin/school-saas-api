@@ -13,6 +13,7 @@ router.use(withMembership);
 
 router
   .openapi(routes.list, handlers.list)
+  .openapi(routes.roll, handlers.roll)
   .openapi(routes.create, handlers.create)
   .openapi(importRoutes.importStudents, importHandlers.importStudents)
   // Before /students/{id}, so `guardians` is never parsed as an id.

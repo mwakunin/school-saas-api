@@ -178,9 +178,39 @@ describe("document verification", () => {
       return { card, assessment, enrollmentId: detail.currentEnrollment.id };
     }
 
+    async function releasedCard(ctx: Awaited<ReturnType<typeof seed>>) {
+      const made = await finalisedCard(ctx);
+      await release(ctx, made.card.id);
+      return made;
+    }
+
+    function release(ctx: Awaited<ReturnType<typeof seed>>, id: string) {
+      return app.request(`/report-cards/${id}/release`, { method: "POST", headers: jsonHeaders("alpha", ctx.admin) });
+    }
+
+    it("proves nothing until it is released, while its comments can still change", async () => {
+      const ctx = await seed("alpha");
+      const { card } = await finalisedCard(ctx);
+      const verify = () => app.request(`/verify/${card.verificationCode}`);
+      const read = async () => (await app.request(`/report-cards/${card.id}`, { headers: tenantHeaders("alpha", ctx.admin) })).json();
+
+      expect((await verify()).status).toBe(404);
+      expect(await read()).toMatchObject({ verificationUrl: null, verificationQrSvg: null });
+
+      await app.request(`/report-cards/${card.id}`, {
+        method: "PATCH",
+        headers: jsonHeaders("alpha", ctx.admin),
+        body: JSON.stringify({ headComment: "An excellent term." }),
+      });
+      const { releasedAt } = await (await release(ctx, card.id)).json();
+
+      expect(await (await verify()).json()).toMatchObject({ status: "valid", issuedAt: releasedAt, summary: { headComment: "An excellent term." } });
+      expect((await read()).verificationUrl).toContain(card.verificationCode);
+    });
+
     it("shows what was printed, not what the marks say now", async () => {
       const ctx = await seed("alpha");
-      const { card, assessment, enrollmentId } = await finalisedCard(ctx);
+      const { card, assessment, enrollmentId } = await releasedCard(ctx);
 
       const before = await (await app.request(`/verify/${card.verificationCode}`)).json();
       expect(before.documentType).toBe("report_card");
@@ -229,7 +259,7 @@ describe("document verification", () => {
 
     it("verifies a child who has since moved class", async () => {
       const ctx = await seed("alpha");
-      const { card } = await finalisedCard(ctx);
+      const { card } = await releasedCard(ctx);
 
       const green = await makeStream(ctx.school, 4, "Green");
       await app.request(`/students/${ctx.student.id}/enrollments`, {
@@ -256,7 +286,7 @@ describe("document verification", () => {
 
     it("names the school as the paper does, and says what it is called now", async () => {
       const ctx = await seed("alpha");
-      const { card } = await finalisedCard(ctx);
+      const { card } = await releasedCard(ctx);
       const verified = async () => (await (await app.request(`/verify/${card.verificationCode}`)).json()).school;
       const issuedBy = { name: ctx.school.name, county: ctx.school.county };
       expect(await verified()).toEqual({ ...issuedBy, renamedTo: null });
@@ -274,6 +304,7 @@ describe("document verification", () => {
         termId: ctx.school.terms[1].id,
         snapshot: older,
         finalisedAt: new Date(),
+        releasedAt: new Date(),
         verificationCode: code,
       });
       expect((await (await app.request(`/verify/${code}`)).json()).school)
@@ -282,7 +313,7 @@ describe("document verification", () => {
 
     it("carries a QR and an address a person could type", async () => {
       const ctx = await seed("alpha");
-      const { card } = await finalisedCard(ctx);
+      const { card } = await releasedCard(ctx);
 
       const printable = await (await app.request(`/report-cards/${card.id}`, {
         headers: tenantHeaders("alpha", ctx.admin),

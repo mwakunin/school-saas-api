@@ -1,4 +1,4 @@
-import type { Column, Content, TableCell, TDocumentDefinitions } from "pdfmake/interfaces";
+import type { Column, Content, ContentSection, ContextPageSize, TableCell, TDocumentDefinitions } from "pdfmake/interfaces";
 
 import { verificationUrlFor } from "./verification";
 
@@ -21,10 +21,10 @@ export interface PrintedPage {
    */
   fields: [label: string, value: string | null | undefined][];
   body: Content[];
-  /** Null on a payment recorded before receipts carried one. */
+  /** Null on a payment recorded before receipts carried one, and on a card not released yet. */
   verificationCode: string | null;
-  /** For a document that is genuine and no longer good. */
-  withdrawn?: { stamp: string; reason: string };
+  /** For a document that does not count: not any more, or not yet. */
+  invalid?: { stamp: string; reason: string };
 }
 
 const MARGIN = 40;
@@ -35,7 +35,7 @@ const RED = "#b00020";
 
 /** The page every document shares: school, title, content, and the QR that proves it. */
 export function printedPage(page: PrintedPage): TDocumentDefinitions {
-  const { school, verificationCode, withdrawn } = page;
+  const { school, verificationCode, invalid } = page;
   const fields = page.fields.filter(([, value]) => value);
   const [[, name], [, admissionNumber]] = fields;
 
@@ -44,7 +44,7 @@ export function printedPage(page: PrintedPage): TDocumentDefinitions {
     pageSize: "A4",
     pageMargins: [MARGIN, MARGIN, MARGIN, 100],
     defaultStyle: { font: "Roboto", fontSize: 10 },
-    watermark: withdrawn ? { text: withdrawn.stamp, color: RED, opacity: 0.15, bold: true } : undefined,
+    watermark: invalid ? { text: invalid.stamp, color: RED, opacity: 0.15, bold: true } : undefined,
     content: [
       { text: school.name, fontSize: 16, bold: true },
       { text: [school.postalAddress, school.county, school.phone].filter(Boolean).join(" · "), color: GREY, margin: [0, 0, 0, 16] },
@@ -55,7 +55,7 @@ export function printedPage(page: PrintedPage): TDocumentDefinitions {
         ],
         margin: [0, 0, 0, 12],
       },
-      ...(withdrawn ? [{ text: withdrawn.reason, bold: true, color: RED, margin: [0, 0, 0, 12] } satisfies Content] : []),
+      ...(invalid ? [{ text: invalid.reason, bold: true, color: RED, margin: [0, 0, 0, 12] } satisfies Content] : []),
       {
         table: { widths: ["auto", "*"], body: fields.map(([label, value]) => [{ text: label, color: GREY }, value!]) },
         layout: "noBorders",
@@ -78,6 +78,50 @@ export function printedPage(page: PrintedPage): TDocumentDefinitions {
         ...(verificationCode ? qrColumns(verificationUrlFor(verificationCode)) : [{ width: "*", text: "" }]),
         { width: "auto", margin: [0, 8, 0, 0], text: `Page ${current} of ${count}`, color: GREY, fontSize: 8 },
       ],
+    }),
+  };
+}
+
+/**
+ * Several documents as one, to print together. Each starts on a new page and
+ * keeps its own header, footer and page numbers, so once they are apart
+ * nothing shows they were printed together.
+ */
+export function boundPages(title: string, documents: TDocumentDefinitions[]): TDocumentDefinitions {
+  const [{ pageSize, pageMargins, defaultStyle }] = documents;
+  return {
+    info: { title },
+    pageSize,
+    pageMargins,
+    defaultStyle,
+    content: documents.map(({ content, header, footer, watermark }): ContentSection => {
+      /*
+       * pdfmake counts pages through the whole file. It draws every header and
+       * then every footer, and does both again each time it lays the pages out
+       * afresh, so the headers find out which pages are this document's and a
+       * header after a footer starts over.
+       */
+      let pages: number[] = [];
+      let counted = false;
+      const own = (part: typeof header, page: number, size: ContextPageSize) =>
+        typeof part === "function" ? part(pages.indexOf(page) + 1, pages.length, size) : part;
+
+      return {
+        section: content,
+        watermark: watermark ?? null,
+        header: (page, _, size) => {
+          if (counted) {
+            pages = [];
+            counted = false;
+          }
+          pages.push(page);
+          return own(header, page, size);
+        },
+        footer: (page, _, size) => {
+          counted = true;
+          return own(footer, page, size);
+        },
+      };
     }),
   };
 }

@@ -13,16 +13,19 @@ router
   .openapi(routes.listAssessments, handlers.listAssessments)
   .openapi(routes.createAssessment, handlers.createAssessment)
   .openapi(routes.getAssessment, handlers.getAssessment)
+  .openapi(routes.updateAssessment, handlers.updateAssessment)
   .openapi(routes.saveScores, handlers.saveScores)
   .openapi(routes.publishAssessment, handlers.publishAssessment)
   .openapi(routes.unpublishAssessment, handlers.unpublishAssessment)
   .openapi(routes.computeResults, handlers.computeResults)
   .openapi(routes.listTermResults, handlers.listTermResults)
-  // Before /report-cards/{id}, so "finalise" is never parsed as an id.
+  // Before /report-cards/{id}, so "finalise" and "pdf" are never parsed as ids.
   .openapi(routes.finaliseReportCard, handlers.finaliseReportCard)
+  .openapi(routes.getClassReportCardsPdf, handlers.getClassReportCardsPdf)
   .openapi(routes.listReportCards, handlers.listReportCards)
   .openapi(routes.getReportCard, handlers.getReportCard)
   .openapi(routes.getReportCardPdf, handlers.getReportCardPdf)
+  .openapi(routes.updateReportCard, handlers.updateReportCard)
   .openapi(routes.releaseReportCard, handlers.releaseReportCard)
   .openapi(routes.meritList, handlers.meritList)
   // Before /transition-certificates/{id}, same reason as the report cards

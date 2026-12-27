@@ -2,9 +2,10 @@ import { and, asc, desc, eq, getTableColumns, ne } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
+import type { AppDb } from "@/db";
 import type { TenantRouteHandler } from "@/lib/types";
 
-import { academicYears, gradeLevels, schools, streams, terms } from "@/db/schema";
+import { academicYears, gradeLevels, memberships, schools, streams, terms } from "@/db/schema";
 import { isCheckViolation, isForeignKeyViolation, isUniqueViolation, pgConstraintName } from "@/lib/db-errors";
 
 import type {
@@ -16,6 +17,9 @@ import type {
   ListGradeLevelsRoute,
   ListStreamsRoute,
   ListTermsRoute,
+  UpdateAcademicYearRoute,
+  UpdateSchoolRoute,
+  UpdateStreamRoute,
   UpdateTermRoute,
 } from "./academic.routes";
 
@@ -49,6 +53,16 @@ export const getSchool: TenantRouteHandler<GetSchoolRoute> = async (c) => {
       HttpStatusCodes.NOT_FOUND,
     );
   }
+
+  return c.json(row, HttpStatusCodes.OK);
+};
+
+export const updateSchool: TenantRouteHandler<UpdateSchoolRoute> = async (c) => {
+  const [row] = await c.var.db
+    .update(schools)
+    .set(c.req.valid("json"))
+    .where(eq(schools.id, c.var.school.id))
+    .returning(schoolForMembers);
 
   return c.json(row, HttpStatusCodes.OK);
 };
@@ -100,6 +114,49 @@ export const createAcademicYear: TenantRouteHandler<CreateAcademicYearRoute> = a
     if (isUniqueViolation(err)) {
       return c.json(
         { message: "That year already exists" },
+        HttpStatusCodes.CONFLICT,
+      );
+    }
+    throw err;
+  }
+};
+
+/**
+ * Makes a year the current one, and every other year not. Undefined for a year
+ * this school does not have.
+ */
+async function makeYearCurrent(tx: Pick<AppDb, "update">, id: string) {
+  await tx
+    .update(academicYears)
+    .set({ isCurrent: false })
+    .where(and(eq(academicYears.isCurrent, true), ne(academicYears.id, id)));
+
+  const [row] = await tx
+    .update(academicYears)
+    .set({ isCurrent: true })
+    .where(eq(academicYears.id, id))
+    .returning();
+
+  return row;
+}
+
+export const updateAcademicYear: TenantRouteHandler<UpdateAcademicYearRoute> = async (c) => {
+  const { id } = c.req.valid("param");
+
+  try {
+    const updated = await c.var.db.transaction(tx => makeYearCurrent(tx, id));
+
+    // The 404 undoes the first update with it: an error status rolls the
+    // request back, so a wrong id cannot leave the school with no year.
+    if (!updated)
+      return c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND);
+
+    return c.json(updated, HttpStatusCodes.OK);
+  }
+  catch (err) {
+    if (isCurrentClash(err)) {
+      return c.json(
+        { message: "Another year was made current a moment ago. Reload and try again." },
         HttpStatusCodes.CONFLICT,
       );
     }
@@ -186,6 +243,9 @@ export const createTerm: TenantRouteHandler<CreateTermRoute> = async (c) => {
         })
         .returning();
 
+      if (body.isCurrent)
+        await makeYearCurrent(tx, body.academicYearId);
+
       return row;
     });
 
@@ -226,6 +286,11 @@ export const updateTerm: TenantRouteHandler<UpdateTermRoute> = async (c) => {
         .set(body)
         .where(eq(terms.id, id))
         .returning();
+
+      // The year goes with its term. Moved one after the other, a lost answer
+      // between the two would leave one year's classes beside another's bills.
+      if (row && body.isCurrent)
+        await makeYearCurrent(tx, row.academicYearId);
 
       return row;
     });
@@ -304,9 +369,38 @@ export const listStreams: TenantRouteHandler<ListStreamsRoute> = async (c) => {
   return c.json(rows, HttpStatusCodes.OK);
 };
 
+/**
+ * Whether somebody may be a class's teacher: they work here today.
+ *
+ * `user` is shared by every school, so its foreign key accepts a stranger.
+ */
+async function isOnStaff(db: AppDb, userId: string): Promise<boolean> {
+  const [found] = await db
+    .select({ id: memberships.id })
+    .from(memberships)
+    .where(and(eq(memberships.userId, userId), eq(memberships.isActive, true), ne(memberships.role, "guardian")))
+    .limit(1);
+  return Boolean(found);
+}
+
+const notOnStaff = {
+  success: false as const,
+  error: {
+    issues: [{
+      code: "custom" as const,
+      path: ["classTeacherId"],
+      message: "A class teacher has to be on the school's staff",
+    }],
+    name: "ZodError",
+  },
+};
+
 export const createStream: TenantRouteHandler<CreateStreamRoute> = async (c) => {
   const body = c.req.valid("json");
   const schoolId = c.var.school.id;
+
+  if (body.classTeacherId && !await isOnStaff(c.var.db, body.classTeacherId))
+    return c.json(notOnStaff, HttpStatusCodes.UNPROCESSABLE_ENTITY);
 
   try {
     const [created] = await c.var.db
@@ -355,6 +449,46 @@ export const createStream: TenantRouteHandler<CreateStreamRoute> = async (c) => 
           },
         },
         HttpStatusCodes.UNPROCESSABLE_ENTITY,
+      );
+    }
+    throw err;
+  }
+};
+
+export const updateStream: TenantRouteHandler<UpdateStreamRoute> = async (c) => {
+  const { id } = c.req.valid("param");
+  const body = c.req.valid("json");
+
+  if (body.classTeacherId && !await isOnStaff(c.var.db, body.classTeacherId))
+    return c.json(notOnStaff, HttpStatusCodes.UNPROCESSABLE_ENTITY);
+
+  try {
+    const [updated] = await c.var.db
+      .update(streams)
+      .set(body)
+      .where(eq(streams.id, id))
+      .returning();
+
+    if (!updated)
+      return c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND);
+
+    const [grade] = await c.var.db
+      .select({
+        id: gradeLevels.id,
+        name: gradeLevels.name,
+        sequence: gradeLevels.sequence,
+        phase: gradeLevels.phase,
+      })
+      .from(gradeLevels)
+      .where(eq(gradeLevels.id, updated.gradeLevelId));
+
+    return c.json({ ...updated, gradeLevel: grade }, HttpStatusCodes.OK);
+  }
+  catch (err) {
+    if (isUniqueViolation(err)) {
+      return c.json(
+        { message: "That grade already has a class by this name for the year" },
+        HttpStatusCodes.CONFLICT,
       );
     }
     throw err;

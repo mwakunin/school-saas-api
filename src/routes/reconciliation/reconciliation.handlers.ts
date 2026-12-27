@@ -16,6 +16,7 @@ import { recordAudit } from "@/lib/audit";
 import { balancesFor } from "@/lib/balances";
 import { encryptSecret, generateCallbackToken } from "@/lib/crypto";
 import { isForeignKeyViolation, isUniqueViolation } from "@/lib/db-errors";
+import { kes } from "@/lib/kes";
 import {
   confirmationUrlFor,
   serialiseCredentials,
@@ -310,7 +311,7 @@ export const allocate: TenantRouteHandler<AllocateRoute> = async (c) => {
     entityType: "mpesa_transaction",
     entityId: id,
     summary:
-      `Allocated ${transaction.amountCents} cents from `
+      `Allocated ${kes(transaction.amountCents)} from `
       + `${transaction.accountReference ?? "a blank reference"} by hand`,
     detail: {
       studentId: body.studentId,
@@ -382,7 +383,7 @@ export const recordAllocations: TenantRouteHandler<RecordAllocationsRoute> = asy
       action: "allocation.recorded",
       entityType: "allocation",
       entityId: row.id,
-      summary: `Allocated ${row.amountCents} cents of a payment to an invoice`,
+      summary: `Allocated ${kes(row.amountCents)} of a payment to an invoice`,
       detail: {
         paymentId: row.paymentId,
         invoiceId: row.invoiceId,
@@ -433,7 +434,7 @@ export const reverseAllocation: TenantRouteHandler<ReverseAllocationRoute> = asy
         action: "allocation.reversed",
         entityType: "allocation",
         entityId: row.id,
-        summary: `Un-allocated ${row.amountCents} cents from an invoice: ${reason}`,
+        summary: `Un-allocated ${kes(row.amountCents)} from an invoice: ${reason}`,
         detail: {
           paymentId: row.paymentId,
           invoiceId: row.invoiceId,

@@ -59,6 +59,7 @@ describe("staff", () => {
 
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({
+        userId: bursar.id,
         name: "Grace Njoroge",
         roles: ["bursar"],
         school: { id: school.id, name: "Alpha Academy" },

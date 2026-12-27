@@ -55,10 +55,14 @@ type SkipReason = "no_guardian" | "no_report_card" | "no_balance";
  * want the same fee reminder twice — that is the exact complaint the
  * `guardians` table exists to prevent (CLAUDE.md §5.3), and it would double
  * the bill for the privilege.
+ *
+ * `aboutFees` leaves out whoever the school recorded as not getting the bills:
+ * an aunt who only collects the child is not to be told what the family owes.
  */
 async function primaryGuardians(
   db: AppDb,
   studentIds: string[],
+  { aboutFees = false } = {},
 ): Promise<Map<string, { guardianId: string; phone: string }>> {
   if (studentIds.length === 0)
     return new Map();
@@ -75,7 +79,10 @@ async function primaryGuardians(
     // `inArray`, not a hand-built array literal. The ids come from our own
     // uuid columns so nothing was reachable, but concatenating values into SQL
     // is a habit worth not having — and the helper is shorter besides.
-    .where(inArray(studentGuardians.studentId, studentIds));
+    .where(and(
+      inArray(studentGuardians.studentId, studentIds),
+      aboutFees ? eq(studentGuardians.receivesInvoices, true) : undefined,
+    ));
 
   const chosen = new Map<string, { guardianId: string; phone: string; isPrimary: boolean }>();
   for (const row of rows) {
@@ -257,7 +264,7 @@ export const feeReminders: TenantRouteHandler<FeeRemindersRoute> = async (c) => 
   const db = c.var.db;
 
   const children = await cohort(db, body);
-  const guardiansByStudent = await primaryGuardians(db, children.map(s => s.studentId));
+  const guardiansByStudent = await primaryGuardians(db, children.map(s => s.studentId), { aboutFees: true });
 
   // The one place the balance formula lives (rule 4). A reminder quoting a
   // figure computed some other way is how a parent gets chased for a bill

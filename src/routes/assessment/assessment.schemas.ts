@@ -26,6 +26,9 @@ export const assessmentDetailSchema = toZodV4SchemaTyped(
   }),
 );
 
+/** Kept to two decimal places, so anything smaller would be stored as nothing. */
+const weight = z.number().min(0.01).max(100);
+
 export const createAssessmentSchema = toZodV4SchemaTyped(
   z.object({
     termId: z.uuid(),
@@ -36,9 +39,26 @@ export const createAssessmentSchema = toZodV4SchemaTyped(
     kind: z.enum(["exam", "cat", "project", "practical", "observation", "national"]),
     /** Null for pure observation, which produces a level and no mark. */
     maxScore: z.number().int().positive().max(1000).optional(),
-    weight: z.number().positive().max(100).optional(),
+    weight: weight.optional(),
     administeredOn: z.iso.date().optional(),
   }),
+);
+
+/**
+ * Putting right what was typed when it was set. What it is an assessment OF —
+ * the term, the subject and the class — stays: its marks hang off those.
+ */
+export const updateAssessmentSchema = toZodV4SchemaTyped(
+  z.object({
+    title: z.string().min(1).max(200),
+    kind: z.enum(["exam", "cat", "project", "practical", "observation", "national"]),
+    maxScore: z.number().int().positive().max(1000).nullable(),
+    weight: weight.nullable(),
+    administeredOn: z.iso.date().nullable(),
+  }).partial().refine(
+    v => Object.values(v).some(value => value !== undefined),
+    { message: "Nothing to change" },
+  ),
 );
 
 /**
@@ -80,6 +100,14 @@ export const saveScoresResultSchema = toZodV4SchemaTyped(
     updated: z.number().int(),
   }),
 );
+
+export const listReportCardsQuerySchema = z.object({
+  termId: z.uuid(),
+  /** Each card holds a whole printed page, so a class asks for its own. */
+  streamId: z.uuid().optional(),
+  enrollmentId: z.uuid().optional(),
+  releasedOnly: z.stringbool().default(false),
+});
 
 export const listAssessmentsQuerySchema = z.object({
   termId: z.uuid().optional(),
@@ -162,6 +190,19 @@ export const finaliseReportCardSchema = toZodV4SchemaTyped(
         path: ["attendancePresent"],
       },
     ),
+);
+
+/** What is written on a card after its results are frozen. Null takes something off again. */
+export const updateReportCardSchema = toZodV4SchemaTyped(
+  z.object({
+    classTeacherComment: z.string().max(2000).nullable().optional(),
+    headComment: z.string().max(2000).nullable().optional(),
+    attendancePresent: z.number().int().min(0).max(400).nullable().optional(),
+    attendanceTotal: z.number().int().min(0).max(400).nullable().optional(),
+  }).refine(
+    changes => Object.values(changes).some(value => value !== undefined),
+    { message: "Send at least one thing to change" },
+  ),
 );
 
 /**

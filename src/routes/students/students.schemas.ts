@@ -349,3 +349,19 @@ export const linkGuardianAccountSchema = toZodV4SchemaTyped(
 export const unlinkGuardianAccountSchema = toZodV4SchemaTyped(
   z.object({ userId: z.string().min(1) }),
 );
+
+export const rollQuerySchema = z.object({ termId: z.uuid() });
+
+export const rollEntrySchema = toZodV4SchemaTyped(
+  z.object({
+    enrollmentId: z.uuid(),
+    studentId: z.uuid(),
+    admissionNumber: z.string(),
+    givenName: z.string(),
+    middleNames: z.string().nullable(),
+    familyName: z.string(),
+    startedOn: z.string(),
+    /** Null while they are still in this class. */
+    endedOn: z.string().nullable(),
+  }),
+);
