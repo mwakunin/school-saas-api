@@ -6,6 +6,7 @@ import type { TestUser } from "@/test/helpers";
 import app from "@/app";
 import db from "@/db";
 import { allocations, guardians, invoiceLines, invoices, payments, studentGuardians, students } from "@/db/schema";
+import { mintVerificationCode } from "@/lib/verification";
 import {
   backendPid,
   makeAllocation,
@@ -811,8 +812,8 @@ describe("fees", () => {
         const second = await signInAt(school.id, "bursar");
         const key = { "idempotency-key": "receipt-book-0001" };
 
-        await post("/payments", slip(kids[0].id), { ...jsonHeaders("alpha", bursar), ...key });
-        const other = await post("/payments", slip(kids[0].id), { ...jsonHeaders("alpha", second), ...key });
+        const first = await (await post("/payments", slip(kids[0].id), { ...jsonHeaders("alpha", bursar), ...key })).json();
+        const other = await post("/payments", { ...slip(kids[0].id), notTheSameAs: [first.id] }, { ...jsonHeaders("alpha", second), ...key });
 
         expect(other.status).toBe(201);
         expect(other.headers.get("idempotent-replayed")).toBeNull();
@@ -837,6 +838,121 @@ describe("fees", () => {
         expect((await res.json()).error.issues[0].path).toEqual(["idempotency-key"]);
         expect(await db.select().from(payments)).toHaveLength(0);
       });
+    });
+
+    describe("one that looks like a payment recorded already", () => {
+      async function counter() {
+        const ctx = await billed("alpha");
+        const second = await signInAt(ctx.school.id, "bursar");
+        const [kid, brother] = ctx.kids;
+        const record = (body: object, as = ctx.bursar) =>
+          post("/payments", { studentId: kid.id, method: "bank", amountCents: 500_000, receivedAt: "2026-02-04T08:00:00Z", ...body }, jsonHeaders("alpha", as));
+        return { ...ctx, second, kid, brother, record };
+      }
+      const asked = async (res: Response) => {
+        expect(res.status).toBe(422);
+        const [issue] = (await res.json()).error.issues;
+        expect(issue.path).toEqual(["notTheSameAs"]);
+        return { message: issue.message as string, like: issue.params.paymentIds as string[] };
+      };
+
+      it("asks about a slip somebody recorded before, whoever it was for and however", async () => {
+        const { school, second, kid, brother, bursar, record } = await counter();
+        const first = await (await record({ reference: "SLIP-889" })).json();
+
+        const { message, like } = await asked(await record({ reference: "slip 889", studentId: brother.id, method: "cash", amountCents: 300_000, receivedAt: "2026-02-20T08:00:00Z" }, second));
+        expect(message).toContain("KES 5,000 with the reference SLIP-889");
+        expect(message).toContain(`${kid.givenName} ${kid.familyName} (${kid.admissionNumber}) on 4 Feb 2026`);
+        expect(await db.select().from(payments)).toHaveLength(1);
+
+        // One slip for two children is an ordinary thing.
+        expect((await record({ reference: "slip 889", studentId: brother.id, notTheSameAs: like }, second)).status).toBe(201);
+        const admin = await signInAt(school.id, "admin");
+        const { entries } = await (await app.request("/audit-log?action=payment.recorded", { headers: tenantHeaders("alpha", admin) })).json();
+        expect(entries).toMatchObject([
+          { summary: "Recorded bank payment of KES 5,000, though it looks like one recorded already", detail: { looksLike: [first.id] } },
+          { summary: "Recorded bank payment of KES 5,000" },
+        ]);
+
+        // It was never this school's slip twice.
+        const beta = await billed("beta");
+        expect((await post("/payments", { studentId: beta.kids[0].id, method: "bank", amountCents: 500_000, reference: "SLIP-889" }, jsonHeaders("beta", beta.bursar))).status).toBe(201);
+        expect((await record({ reference: "SLIP-890" }, bursar)).status).toBe(201);
+      });
+
+      it("asks about the same amount for the same child on one day, with no reference to tell them apart", async () => {
+        const { brother, record } = await counter();
+        // Half past one in the morning of the 4th, in Nairobi.
+        expect((await record({ method: "cash", receivedAt: "2026-02-03T22:30:00Z" })).status).toBe(201);
+        await asked(await record({ method: "cash" }));
+        await asked(await record({ method: "cash", reference: "Receipt 12" }));
+        await asked(await record({ method: "cash", reference: "Cash" }));
+
+        for (const other of [{ studentId: brother.id }, { amountCents: 500_100 }, { receivedAt: "2026-02-05T08:00:00Z" }, { method: "cheque" }])
+          expect((await record({ method: "cash", ...other })).status).toBe(201);
+      });
+
+      it("knows two references apart, and does not take a word for one", async () => {
+        const { brother, record } = await counter();
+        expect((await record({ reference: "SLIP-1" })).status).toBe(201);
+        expect((await record({ reference: "SLIP-2" })).status).toBe(201);
+        expect((await record({ reference: "Fees", amountCents: 200_000 })).status).toBe(201);
+        expect((await record({ reference: "fees", amountCents: 200_000, studentId: brother.id })).status).toBe(201);
+      });
+
+      it("asks again when another like it was recorded in the meantime", async () => {
+        const { second, record } = await counter();
+        const cash = { method: "cash" };
+        const first = await (await record(cash)).json();
+        // Two people have the family's second slip, and both have seen the first.
+        const { like } = await asked(await record(cash));
+        await asked(await record(cash, second));
+        const other = await (await record({ ...cash, notTheSameAs: like })).json();
+
+        const again = await asked(await record({ ...cash, notTheSameAs: like }, second));
+        expect(again.like.toSorted()).toEqual([first.id, other.id].toSorted());
+        expect(await db.select().from(payments)).toHaveLength(2);
+        expect((await record({ ...cash, notTheSameAs: again.like }, second)).status).toBe(201);
+      });
+
+      it("forgets one that was reversed", async () => {
+        const { bursar, record } = await counter();
+        const wrong = await (await record({ reference: "SLIP-889" })).json();
+        await post(`/payments/${wrong.id}/reverse`, { reason: "Wrong child" }, jsonHeaders("alpha", bursar));
+        expect((await record({ reference: "SLIP-889" })).status).toBe(201);
+      });
+
+      it("waits for somebody who is recording at this moment, and sees what they recorded", async () => {
+        const { school, kid, record } = await counter();
+        const holderPid = Promise.withResolvers<number>();
+        const commit = Promise.withResolvers<void>();
+        const holder = db.transaction(async (tx) => {
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`payments.record:${school.id}`}, 0))`);
+          await tx.insert(payments).values({
+            schoolId: school.id,
+            studentId: kid.id,
+            method: "bank",
+            amountCents: 500_000,
+            reference: "SLIP-889",
+            receivedAt: new Date(),
+            verificationCode: mintVerificationCode(),
+          });
+          holderPid.resolve(await backendPid(tx));
+          await commit.promise;
+        });
+
+        let pending: Promise<Response>;
+        try {
+          const pid = await holderPid.promise;
+          pending = Promise.resolve(record({ reference: "SLIP-889" }));
+          expect(await waitForBlockedBackend(pid, 15_000)).toBe(true);
+        }
+        finally {
+          commit.resolve();
+          await holder;
+        }
+        await asked(await pending);
+      }, 30_000);
     });
 
     it("refuses an M-Pesa payment entered by hand", async () => {

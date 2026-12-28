@@ -1,6 +1,6 @@
 import type { Context } from "hono";
 
-import { and, asc, count, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, count, countDistinct, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 
 import type { AppDb } from "@/db";
@@ -15,6 +15,7 @@ import {
   streams,
   studentGuardians,
   students,
+  user,
 } from "@/db/schema";
 import { recordAudit } from "@/lib/audit";
 import { balancesFor } from "@/lib/balances";
@@ -23,6 +24,7 @@ import { segmentsFor } from "@/lib/sms";
 
 import type {
   FeeRemindersRoute,
+  ListSmsBatchesRoute,
   ListSmsRoute,
   ResultsNoticeRoute,
 } from "./messaging.routes";
@@ -430,5 +432,57 @@ export const listSms: TenantRouteHandler<ListSmsRoute> = async (c) => {
     total: totals.reduce((sum, t) => sum + t.messages, 0),
     totalCostCents: totals.reduce((sum, t) => sum + t.costCents, 0),
     byStatus: Object.fromEntries(totals.map(t => [t.status, t.messages])),
+  }, HttpStatusCodes.OK);
+};
+
+export const listSmsBatches: TenantRouteHandler<ListSmsBatchesRoute> = async (c) => {
+  const query = c.req.valid("query");
+  const db = c.var.db;
+
+  const where = and(
+    isNotNull(smsMessages.batchId),
+    query.kind ? eq(smsMessages.kind, query.kind) : undefined,
+  );
+
+  const [{ total }] = await db
+    .select({ total: countDistinct(smsMessages.batchId) })
+    .from(smsMessages)
+    .where(where);
+
+  // A batch is one kind, sent by one person, all queued at once.
+  const queuedAt = sql<Date>`min(${smsMessages.queuedAt})`.mapWith(smsMessages.queuedAt);
+  const batches = await db
+    .select({
+      batchId: sql<string>`${smsMessages.batchId}`,
+      kind: smsMessages.kind,
+      queuedAt,
+      requestedByName: user.name,
+      messages: count(),
+      costCents: sql<number>`coalesce(sum(${smsMessages.costCents}), 0)::int`,
+      sample: sql<string>`min(${smsMessages.body})`,
+    })
+    .from(smsMessages)
+    .leftJoin(user, eq(smsMessages.requestedBy, user.id))
+    .where(where)
+    .groupBy(smsMessages.batchId, smsMessages.kind, user.id, user.name)
+    .orderBy(desc(queuedAt), asc(smsMessages.batchId))
+    .limit(query.limit)
+    .offset(query.offset);
+
+  const statuses = batches.length === 0
+    ? []
+    : await db
+        .select({ batchId: smsMessages.batchId, status: smsMessages.status, messages: count() })
+        .from(smsMessages)
+        .where(inArray(smsMessages.batchId, batches.map(batch => batch.batchId)))
+        .groupBy(smsMessages.batchId, smsMessages.status);
+
+  return c.json({
+    batches: batches.map(batch => ({
+      ...batch,
+      queuedAt: batch.queuedAt.toISOString(),
+      byStatus: Object.fromEntries(statuses.filter(one => one.batchId === batch.batchId).map(one => [one.status, one.messages])),
+    })),
+    total,
   }, HttpStatusCodes.OK);
 };

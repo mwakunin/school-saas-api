@@ -31,6 +31,7 @@ import {
 } from "@/lib/balances";
 import { isForeignKeyViolation, isUniqueViolation } from "@/lib/db-errors";
 import { kes } from "@/lib/kes";
+import { askAbout, lookalikesOf } from "@/lib/lookalike-payments";
 import { releaseReversedTransaction } from "@/lib/mpesa-matching";
 import { sendPdf } from "@/lib/pdf";
 import { receiptDocument } from "@/lib/printed-documents";
@@ -858,6 +859,12 @@ export const listInvoiceAllocations: TenantRouteHandler<ListInvoiceAllocationsRo
 export const recordPayment: TenantRouteHandler<RecordPaymentRoute> = async (c) => {
   const body = c.req.valid("json");
   const db = c.var.db;
+  const receivedAt = body.receivedAt ? new Date(body.receivedAt) : new Date();
+
+  const lookalikes = await lookalikesOf(db, { ...body, schoolId: c.var.school.id, receivedAt });
+  const question = askAbout(lookalikes, body.notTheSameAs);
+  if (question)
+    return c.json(question, HttpStatusCodes.UNPROCESSABLE_ENTITY);
 
   try {
     const [created] = await db
@@ -869,7 +876,7 @@ export const recordPayment: TenantRouteHandler<RecordPaymentRoute> = async (c) =
         amountCents: body.amountCents,
         reference: body.reference,
         recordedBy: c.var.user!.id,
-        receivedAt: body.receivedAt ? new Date(body.receivedAt) : new Date(),
+        receivedAt,
         // Printed on the receipt, so a parent's copy can be checked back
         // against us — including after a reversal, which is the case a
         // family most often turns up about.
@@ -883,8 +890,8 @@ export const recordPayment: TenantRouteHandler<RecordPaymentRoute> = async (c) =
       action: "payment.recorded",
       entityType: "payment",
       entityId: created.id,
-      summary: `Recorded ${body.method} payment of ${kes(body.amountCents)}`,
-      detail: { studentId: body.studentId },
+      summary: `Recorded ${body.method} payment of ${kes(body.amountCents)}${lookalikes.length > 0 ? ", though it looks like one recorded already" : ""}`,
+      detail: { studentId: body.studentId, ...(lookalikes.length > 0 && { looksLike: lookalikes.map(earlier => earlier.id) }) },
     });
 
     return c.json(created, HttpStatusCodes.CREATED);

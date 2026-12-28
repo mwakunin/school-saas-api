@@ -12,6 +12,7 @@ import {
   reportCards,
   smsMessages,
   studentGuardians,
+  user as userTable,
 } from "@/db/schema";
 import { drainOutbox, MAX_ATTEMPTS } from "@/jobs/outbox-worker";
 import * as smsModule from "@/lib/sms";
@@ -107,6 +108,46 @@ describe("messaging", () => {
   beforeEach(async () => {
     await resetDb();
     sentSms.length = 0;
+  });
+
+  describe("every send there has been", () => {
+    const list = async (subdomain: string, as: TestUser, query = "") => {
+      const res = await app.request(`/sms/batches${query}`, { headers: tenantHeaders(subdomain, as) });
+      expect(res.status).toBe(200);
+      return res.json();
+    };
+
+    it("is one line each, newest first, with who sent it and where it got to", async () => {
+      const ctx = await seed("alpha");
+      expect(await list("alpha", ctx.bursar)).toEqual({ batches: [], total: 0 });
+      await db.update(userTable).set({ name: "Akinyi Bursar" }).where(eq(userTable.id, ctx.bursar.id));
+      await db.update(userTable).set({ name: "Mutua Head" }).where(eq(userTable.id, ctx.admin.id));
+
+      const first = await sendReminders(ctx, { minBalanceCents: 0 });
+      await post("/sms/fee-reminders", { minBalanceCents: 0 }, jsonHeaders("alpha", ctx.bursar));
+      const res = await post("/sms/results-notice", { termId: ctx.term.id, releasedOnly: false, message: "Results are out for {name}.", dryRun: false }, jsonHeaders("alpha", ctx.admin));
+      const second = await res.json();
+
+      const { batches, total } = await list("alpha", ctx.bursar);
+      // The preview in between is not one: nothing was sent.
+      expect(total).toBe(2);
+      expect(batches).toEqual([
+        { batchId: second.batchId, kind: "results", queuedAt: expect.any(String), requestedByName: "Mutua Head", messages: 2, costCents: 0, byStatus: { queued: 2 }, sample: expect.stringContaining("Results are out for") },
+        { batchId: first.batchId, kind: "fees", queuedAt: expect.any(String), requestedByName: "Akinyi Bursar", messages: 2, costCents: 160, byStatus: { sent: 2 }, sample: expect.stringContaining("KES") },
+      ]);
+
+      expect((await list("alpha", ctx.bursar, "?kind=fees")).batches.map((one: { batchId: string }) => one.batchId)).toEqual([first.batchId]);
+      expect(await list("alpha", ctx.bursar, "?limit=1&offset=1")).toMatchObject({ total: 2, batches: [{ batchId: first.batchId }] });
+
+      const beta = await seed("beta");
+      expect(await list("beta", beta.admin)).toEqual({ batches: [], total: 0 });
+    });
+
+    it("is for staff", async () => {
+      const ctx = await seed("alpha");
+      const parent = await signInAt(ctx.school.id, "guardian");
+      expect((await app.request("/sms/batches", { headers: tenantHeaders("alpha", parent) })).status).toBe(403);
+    });
   });
 
   describe("the preview", () => {
