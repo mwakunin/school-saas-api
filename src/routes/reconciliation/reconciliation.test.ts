@@ -9,8 +9,10 @@ import { allocations, mpesaTransactions, outbox, payments, schools } from "@/db/
 import { runAsSchool } from "@/db/tenant-transaction";
 import { drainOutbox } from "@/jobs/outbox-worker";
 import { generateCallbackToken } from "@/lib/crypto";
+import { lookalikesOf } from "@/lib/lookalike-payments";
 import { resetC2bTokenCache } from "@/lib/mpesa-c2b";
 import { allocateTransaction } from "@/lib/mpesa-matching";
+import { mintVerificationCode } from "@/lib/verification";
 import {
   backendPid,
   makeInvoice,
@@ -213,6 +215,114 @@ describe("reconciliation", () => {
       expect(payment.schoolId).toBe(beta.school.id);
       expect(payment.studentId).not.toBe(alpha.wanjiku.id);
     });
+  });
+
+  describe("money somebody already typed in by hand", () => {
+    /** The parent showed the receipt at the counter before Safaricom told us. */
+    async function typedIn(reference = "M-Pesa rktqdm7w6s") {
+      const ctx = await seed("alpha");
+      const headers = jsonHeaders("alpha", ctx.bursar);
+      const res = await post("/payments", {
+        studentId: ctx.wanjiku.id,
+        method: "cash",
+        amountCents: 1_800_000,
+        reference,
+        receivedAt: "2026-01-15T12:00:00Z",
+      }, { ...headers, "idempotency-key": "typed-in-by-hand" });
+      expect(res.status).toBe(201);
+      const first = await res.json();
+      await ctx.confirm();
+      const waiting = async () => (await db.select().from(mpesaTransactions))[0];
+      return { ...ctx, headers, first, waiting };
+    }
+    const LIKE = "This looks like a payment recorded already: KES 18,000 with the reference M-Pesa rktqdm7w6s, for Wanjiku ";
+
+    it("leaves the confirmation for a person, and says why", async () => {
+      const { headers, waiting } = await typedIn();
+      await drainOutbox();
+      expect(await waiting()).toMatchObject({ status: "unmatched", statusReason: expect.stringContaining(LIKE) });
+
+      const sweep = await post("/mpesa/transactions/match", {}, headers);
+      expect(await sweep.json()).toMatchObject({ examined: 1, allocated: 0, stillUnmatched: 1 });
+      expect(await db.select().from(payments)).toHaveLength(1);
+    });
+
+    it("matches by itself once the one typed in is reversed", async () => {
+      const { headers, first, waiting } = await typedIn();
+      await drainOutbox();
+      await post(`/payments/${first.id}/reverse`, { reason: "It was M-Pesa" }, headers);
+
+      const sweep = await post("/mpesa/transactions/match", {}, headers);
+      expect(await sweep.json()).toMatchObject({ allocated: 1 });
+      expect(await waiting()).toMatchObject({ status: "allocated", statusReason: null });
+    });
+
+    it("asks a bursar who matches it, whoever it is for, and takes the answer", async () => {
+      const { school, headers, first, waiting, otieno } = await typedIn();
+      const { id } = await waiting();
+      const match = (body: object) => post(`/mpesa/transactions/${id}/allocate`, { studentId: otieno.id, ...body }, headers);
+
+      const question = await match({});
+      expect(question.status).toBe(422);
+      const [issue] = (await question.json()).error.issues;
+      expect(issue).toMatchObject({ path: ["notTheSameAs"], message: expect.stringContaining(LIKE), params: { paymentIds: [first.id] } });
+      expect(await db.select().from(payments)).toHaveLength(1);
+
+      expect((await match({ notTheSameAs: [first.id] })).status).toBe(200);
+      expect(await db.select().from(payments)).toHaveLength(2);
+      const admin = await signInAt(school.id, "admin");
+      const { entries } = await (await app.request("/audit-log?action=mpesa.allocated", { headers: tenantHeaders("alpha", admin) })).json();
+      expect(entries).toMatchObject([{
+        summary: "Allocated KES 18,000 from 2026/118 by hand, though it looks like a payment recorded already",
+        detail: { looksLike: [first.id] },
+      }]);
+    });
+
+    it("does not hold back a payment for being the same amount on the same day", async () => {
+      const { headers, confirm } = await typedIn("Cash");
+      await confirm({ TransID: "RKTQDMZWAS" });
+      const sweep = await post("/mpesa/transactions/match", {}, headers);
+      expect(await sweep.json()).toMatchObject({ examined: 2, allocated: 2 });
+    });
+
+    it.each(["RKTQDMZWAS", "M-Pesa rktqdmzwas"])("asks about a receipt with no digit in it, typed in afterwards as %s", async (reference) => {
+      const { bursar, otieno, confirm } = await seed("alpha");
+      await confirm({ TransID: "RKTQDMZWAS" });
+      await drainOutbox();
+      const [matched] = await db.select().from(payments);
+      const type = (body: object, key: string) => post(
+        "/payments",
+        { studentId: otieno.id, method: "cash", amountCents: 500_000, ...body },
+        { ...jsonHeaders("alpha", bursar), "idempotency-key": key },
+      );
+
+      const question = await type({ reference }, "typed-in-by-hand-1");
+      expect(question.status).toBe(422);
+      expect((await question.json()).error.issues[0].params).toEqual({ paymentIds: [matched.id] });
+      expect((await type({ reference: "M-Pesa" }, "typed-in-by-hand-2")).status).toBe(201);
+    });
+
+    it("waits for somebody who is typing it in at this moment", async () => {
+      const { school, bursar, wanjiku, confirm } = await seed("alpha");
+      await confirm();
+      let sweep: Promise<Response> | undefined;
+      await runAsSchool(school.id, async (tx) => {
+        await lookalikesOf(tx, { schoolId: school.id, studentId: wanjiku.id, method: "cash", amountCents: 1_800_000, receivedAt: new Date() });
+        const typing = await backendPid(tx);
+        sweep = Promise.resolve(post("/mpesa/transactions/match", {}, jsonHeaders("alpha", bursar)));
+        expect(await waitForBlockedBackend(typing, 15_000)).toBe(true);
+        await tx.insert(payments).values({
+          schoolId: school.id,
+          studentId: wanjiku.id,
+          method: "cash",
+          amountCents: 1_800_000,
+          reference: "RKTQDM7W6S",
+          receivedAt: new Date(),
+          verificationCode: mintVerificationCode(),
+        });
+      });
+      expect(await (await sweep!).json()).toMatchObject({ allocated: 0, stillUnmatched: 1 });
+    }, 30_000);
   });
 
   describe("working through a backlog", () => {

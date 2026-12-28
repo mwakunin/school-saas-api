@@ -157,6 +157,13 @@ export const listInvoicesQuerySchema = z.object({
 
 export const paymentSchema = toZodV4SchemaTyped(rawPayment);
 
+/**
+ * Two children can be paid for with one slip, so a payment that looks like one
+ * recorded already is asked about rather than refused. This answers, with the
+ * ids that were in the question.
+ */
+export const notTheSameAs = z.array(z.uuid()).default([]);
+
 export const recordPaymentSchema = toZodV4SchemaTyped(
   z.object({
     studentId: z.uuid(),
@@ -169,11 +176,7 @@ export const recordPaymentSchema = toZodV4SchemaTyped(
     amountCents: wholeShillings(z.number()).positive(),
     reference: z.string().max(100).optional(),
     receivedAt: z.iso.datetime().optional(),
-    /**
-     * Two children can be paid for with one slip, so a payment that looks like
-     * one recorded already is asked about rather than refused. This answers.
-     */
-    recordAnyway: z.boolean().default(false),
+    notTheSameAs,
   }),
 );
 

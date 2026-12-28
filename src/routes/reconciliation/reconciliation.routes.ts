@@ -94,7 +94,10 @@ export const allocate = createRoute({
     "Creates the ledger entry and marks the confirmation allocated, in one "
     + "transaction. The raw confirmation is not altered — reversing the "
     + "payment later returns it to the queue, which is what makes a wrong "
-    + "allocation recoverable.",
+    + "allocation recoverable.\n\n"
+    + "When the receipt was already typed in by hand, the answer is 422 on "
+    + "`notTheSameAs`, as for `POST /payments`. If it is the same money, set "
+    + "this confirmation aside or reverse the other payment first.",
   middleware: [money],
   request: {
     params: IdUUIDParamsSchema,
@@ -108,7 +111,7 @@ export const allocate = createRoute({
     ),
     [HttpStatusCodes.UNPROCESSABLE_ENTITY]: jsonContent(
       createErrorSchema(allocateSchema),
-      "Validation error, or the student belongs to another school",
+      "Validation error, the student belongs to another school, or it looks like a payment recorded already",
     ),
     ...errorResponses,
   },
@@ -226,7 +229,8 @@ export const runMatcher = createRoute({
     "Worth running after the register changes: a child admitted late, or an "
     + "admission number corrected, turns yesterday's unmatched payments into "
     + "today's matches without anyone re-keying them. Only allocates what is "
-    + "unambiguous, and leaves a payment somebody reversed for a person.\n\n"
+    + "unambiguous, and leaves for a person a payment somebody reversed, or "
+    + "one that was already recorded by hand.\n\n"
     + "Sweeps a bounded batch and returns a cursor. Pass it back as `after` to "
     + "continue — a queue deeper than one batch needs more than one call, and "
     + "the cursor is what stops each call re-examining the same unmatchable "

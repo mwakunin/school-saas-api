@@ -3,6 +3,7 @@ import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
 import type { AppDb } from "@/db";
+import type { Lookalike } from "@/lib/lookalike-payments";
 import type { TenantRouteHandler } from "@/lib/types";
 
 import { allocations, mpesaTransactions, outbox, payments, schools, students } from "@/db/schema";
@@ -269,13 +270,18 @@ export const allocate: TenantRouteHandler<AllocateRoute> = async (c) => {
     );
   }
 
+  let lookalikes: Lookalike[];
   try {
-    await allocateTransaction(db, {
+    const attempt = await allocateTransaction(db, {
       schoolId: c.var.school.id,
       transaction,
       studentId: body.studentId,
       recordedBy: c.var.user!.id,
+      notTheSameAs: body.notTheSameAs,
     });
+    if (attempt.question)
+      return c.json(attempt.question, HttpStatusCodes.UNPROCESSABLE_ENTITY);
+    lookalikes = attempt.lookalikes;
   }
   catch (err) {
     // The lock above is what stops two people allocating it at once. The
@@ -312,11 +318,13 @@ export const allocate: TenantRouteHandler<AllocateRoute> = async (c) => {
     entityId: id,
     summary:
       `Allocated ${kes(transaction.amountCents)} from `
-      + `${transaction.accountReference ?? "a blank reference"} by hand`,
+      + `${transaction.accountReference ?? "a blank reference"} by hand`
+      + `${lookalikes.length > 0 ? ", though it looks like a payment recorded already" : ""}`,
     detail: {
       studentId: body.studentId,
       accountReference: transaction.accountReference,
       transactionId: transaction.transactionId,
+      ...(lookalikes.length > 0 && { looksLike: lookalikes.map(earlier => earlier.id) }),
     },
   });
 

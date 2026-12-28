@@ -7,6 +7,7 @@ import type { AppDb } from "@/db";
 
 import { mpesaTransactions, payments, students } from "@/db/schema";
 import { runAsSchool } from "@/db/tenant-transaction";
+import { askAbout, lookalikesOf } from "@/lib/lookalike-payments";
 import { mintVerificationCode } from "@/lib/verification";
 
 /**
@@ -49,7 +50,7 @@ export function normalisedAdmissionNumber(column: AnyColumn) {
 
 export type MatchOutcome
   = | { kind: "matched"; studentId: string; confidence: "exact" | "normalised" }
-    | { kind: "unmatched"; reason: "no_reference" | "no_candidate" | "ambiguous" };
+    | { kind: "unmatched"; reason: "no_reference" | "no_candidate" | "ambiguous" | "recorded_already" };
 
 /**
  * Finds the student a reference names, if exactly one is named.
@@ -133,6 +134,9 @@ export interface AllocationResult {
  * bursar's decision, and guessing "the oldest unpaid invoice" produces a
  * plausible allocation that is wrong whenever a parent is paying next term in
  * advance.
+ *
+ * Nothing is written when the receipt was already typed in by hand, and the
+ * answer is a question, unless `notTheSameAs` has answered it.
  */
 export async function allocateTransaction(
   db: AppDb,
@@ -141,9 +145,22 @@ export async function allocateTransaction(
     transaction: { id: string; amountCents: number; transactedAt: Date; transactionId: string };
     studentId: string;
     recordedBy?: string | null;
+    notTheSameAs?: string[];
   },
-): Promise<void> {
-  await db.transaction(async (tx) => {
+) {
+  return db.transaction(async (tx) => {
+    const lookalikes = await lookalikesOf(tx, {
+      schoolId: input.schoolId,
+      studentId: input.studentId,
+      method: "mpesa",
+      amountCents: input.transaction.amountCents,
+      reference: input.transaction.transactionId,
+      receivedAt: input.transaction.transactedAt,
+    });
+    const question = askAbout(lookalikes, input.notTheSameAs ?? []);
+    if (question)
+      return { lookalikes, question };
+
     await tx.insert(payments).values({
       schoolId: input.schoolId,
       studentId: input.studentId,
@@ -165,7 +182,37 @@ export async function allocateTransaction(
       .update(mpesaTransactions)
       .set({ status: "allocated", statusReason: null })
       .where(eq(mpesaTransactions.id, input.transaction.id));
+
+    return { lookalikes };
   });
+}
+
+/**
+ * Credits a waiting confirmation to the child its reference names, if it names
+ * one and nobody has recorded the money already.
+ *
+ * One that was recorded already waits, and says why. Which of the two to keep
+ * is for a person: they may be one payment typed in twice, or one M-Pesa
+ * payment that somebody divided between two children by hand.
+ */
+async function matchWaiting(
+  db: AppDb,
+  schoolId: string,
+  transaction: typeof mpesaTransactions.$inferSelect,
+): Promise<MatchOutcome> {
+  const outcome = await matchReference(db, transaction.accountReference);
+  if (outcome.kind === "unmatched")
+    return outcome;
+
+  const { question } = await allocateTransaction(db, { schoolId, transaction, studentId: outcome.studentId });
+  if (!question)
+    return outcome;
+
+  await db
+    .update(mpesaTransactions)
+    .set({ statusReason: question.error.issues[0].message })
+    .where(eq(mpesaTransactions.id, transaction.id));
+  return { kind: "unmatched", reason: "recorded_already" };
 }
 
 /**
@@ -208,14 +255,7 @@ export async function matchOnArrival(job: {
     if (!transaction)
       return "skipped";
 
-    const outcome = await matchReference(tx, transaction.accountReference);
-    if (outcome.kind === "matched") {
-      await allocateTransaction(tx, {
-        schoolId: job.schoolId,
-        transaction,
-        studentId: outcome.studentId,
-      });
-    }
+    await matchWaiting(tx, job.schoolId, transaction);
     return "done";
   });
 }
@@ -322,19 +362,8 @@ export async function matchUnallocated(
 
   const results: AllocationResult[] = [];
 
-  for (const transaction of pending) {
-    const outcome = await matchReference(db, transaction.accountReference);
-
-    if (outcome.kind === "matched") {
-      await allocateTransaction(db, {
-        schoolId,
-        transaction,
-        studentId: outcome.studentId,
-      });
-    }
-
-    results.push({ transactionId: transaction.id, outcome });
-  }
+  for (const transaction of pending)
+    results.push({ transactionId: transaction.id, outcome: await matchWaiting(db, schoolId, transaction) });
 
   const last = pending.at(-1);
 

@@ -4,6 +4,8 @@ import { createSelectSchema } from "drizzle-zod";
 import { mpesaTransactions } from "@/db/schema";
 import { toZodV4SchemaTyped } from "@/lib/zod-utils";
 
+import { notTheSameAs } from "../fees/fees.schemas";
+
 const rawTransaction = createSelectSchema(mpesaTransactions);
 
 /**
@@ -60,6 +62,7 @@ export const allocateSchema = toZodV4SchemaTyped(
      * separate act — POST /payments/{id}/allocations — and guessing the oldest
      * unpaid invoice is wrong every time someone pays next term in advance.
      */
+    notTheSameAs,
   }),
 );
 

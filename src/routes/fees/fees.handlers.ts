@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
@@ -29,9 +29,9 @@ import {
   outstandingByClass,
   recomputeInvoiceTotal,
 } from "@/lib/balances";
-import { BUSINESS_TIME_ZONE, businessDay, printedDay } from "@/lib/dates";
 import { isForeignKeyViolation, isUniqueViolation } from "@/lib/db-errors";
 import { kes } from "@/lib/kes";
+import { askAbout, lookalikesOf } from "@/lib/lookalike-payments";
 import { releaseReversedTransaction } from "@/lib/mpesa-matching";
 import { sendPdf } from "@/lib/pdf";
 import { receiptDocument } from "@/lib/printed-documents";
@@ -856,78 +856,15 @@ export const listInvoiceAllocations: TenantRouteHandler<ListInvoiceAllocationsRo
 // Payments
 // ---------------------------------------------------------------------------
 
-/** A reference as two people would write the same one: `Slip 88-1` is `SLIP881`. */
-const plainReference = (reference: string) => reference.replace(/[^A-Z0-9]/gi, "").toUpperCase();
-
-/**
- * The payment this one looks like, if one is recorded already.
- *
- * A slip is recorded twice when two people work from one pile, or one person
- * comes back to it. The idempotency key does not help there, because each of
- * them means to record it. The family is then short by money that never came,
- * and nobody looks for it.
- *
- * The reference says it best, whoever it was recorded for and however: a bank
- * slip under a brother's name, or an M-Pesa receipt typed in as cash. One with
- * no digit in it is "cash" or "fees" and says nothing. Without two references
- * to tell them apart, it is the same amount for the same child on one day.
- */
-async function lookalike(db: AppDb, payment: { studentId: string; method: string; amountCents: number; reference?: string; receivedAt: Date }) {
-  const typed = plainReference(payment.reference ?? "");
-  const reference = /\d/.test(typed) ? typed : "";
-  const theirs = sql`upper(regexp_replace(coalesce(${payments.reference}, ''), '[^A-Za-z0-9]', '', 'g'))`;
-
-  const [found] = await db
-    .select({
-      id: payments.id,
-      amountCents: payments.amountCents,
-      reference: payments.reference,
-      receivedAt: payments.receivedAt,
-      givenName: students.givenName,
-      familyName: students.familyName,
-      admissionNumber: students.admissionNumber,
-    })
-    .from(payments)
-    .innerJoin(students, eq(payments.studentId, students.id))
-    .where(and(
-      isNull(payments.reversedAt),
-      or(
-        reference ? sql`${theirs} = ${reference}` : undefined,
-        and(
-          eq(payments.studentId, payment.studentId),
-          eq(payments.amountCents, payment.amountCents),
-          eq(payments.method, payment.method as typeof payments.$inferSelect.method),
-          sql`(${payments.receivedAt} AT TIME ZONE ${BUSINESS_TIME_ZONE})::date = ${businessDay(payment.receivedAt)}`,
-          reference ? sql`${theirs} !~ '[0-9]'` : undefined,
-        ),
-      ),
-    ))
-    .orderBy(desc(payments.receivedAt))
-    .limit(1);
-
-  return found;
-}
-
 export const recordPayment: TenantRouteHandler<RecordPaymentRoute> = async (c) => {
   const body = c.req.valid("json");
   const db = c.var.db;
   const receivedAt = body.receivedAt ? new Date(body.receivedAt) : new Date();
 
-  // One at a time at each school, so that two people with the same slip do not
-  // both look before either has recorded it.
-  await db.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`payments.record:${c.var.school.id}`}, 0))`);
-  const twin = await lookalike(db, { ...body, receivedAt });
-
-  if (twin && !body.recordAnyway) {
-    const day = printedDay(businessDay(twin.receivedAt));
-    return c.json(
-      fieldError(
-        ["recordAnyway"],
-        `This looks like a payment recorded already: ${kes(twin.amountCents)}${twin.reference ? ` with the reference ${twin.reference}` : ""}, for ${twin.givenName} ${twin.familyName} (${twin.admissionNumber}) on ${day}.`,
-      ),
-      HttpStatusCodes.UNPROCESSABLE_ENTITY,
-    );
-  }
+  const lookalikes = await lookalikesOf(db, { ...body, schoolId: c.var.school.id, receivedAt });
+  const question = askAbout(lookalikes, body.notTheSameAs);
+  if (question)
+    return c.json(question, HttpStatusCodes.UNPROCESSABLE_ENTITY);
 
   try {
     const [created] = await db
@@ -953,8 +890,8 @@ export const recordPayment: TenantRouteHandler<RecordPaymentRoute> = async (c) =
       action: "payment.recorded",
       entityType: "payment",
       entityId: created.id,
-      summary: `Recorded ${body.method} payment of ${kes(body.amountCents)}${twin ? ", though it looks like one recorded already" : ""}`,
-      detail: { studentId: body.studentId, ...(twin && { looksLike: twin.id }) },
+      summary: `Recorded ${body.method} payment of ${kes(body.amountCents)}${lookalikes.length > 0 ? ", though it looks like one recorded already" : ""}`,
+      detail: { studentId: body.studentId, ...(lookalikes.length > 0 && { looksLike: lookalikes.map(earlier => earlier.id) }) },
     });
 
     return c.json(created, HttpStatusCodes.CREATED);

@@ -302,10 +302,11 @@ export const recordPayment = createRoute({
     + "the same key, the payment is not recorded twice — the first answer comes "
     + "back, marked `Idempotent-Replayed`.\n\n"
     + "Money that looks like a payment recorded already is answered with 422 "
-    + "on `recordAnyway`, and a message that names the earlier one: the same "
+    + "on `notTheSameAs`, and a message that names the earlier one: the same "
     + "reference, or the same amount for the same child on the same day when "
-    + "the two references do not tell them apart. Sent again with "
-    + "`recordAnyway: true`, it is recorded.",
+    + "the two references do not tell them apart. The issue's "
+    + "`params.paymentIds` are the payments it looks like. Sent again with "
+    + "those as `notTheSameAs`, it is recorded.",
   middleware: [money, requireIdempotencyKey()],
   request: {
     headers: idempotencyKeySchema,
