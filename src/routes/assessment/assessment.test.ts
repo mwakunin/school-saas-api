@@ -6,6 +6,7 @@ import type { TestUser } from "@/test/helpers";
 import app from "@/app";
 import db from "@/db";
 import {
+  assessments,
   assessmentScores,
   competencies,
   enrollments,
@@ -915,6 +916,82 @@ describe("assessment", () => {
     });
   });
 
+  describe("removing one that was made by mistake", () => {
+    async function mistaken() {
+      const ctx = await seed("alpha");
+      const exam = await makeAssessment(ctx);
+      const teacher = jsonHeaders("alpha", ctx.teacher);
+      const score = { scores: [{ enrollmentId: ctx.pupils[0].enrolmentId, rawScore: 80 }] };
+      await put(`/assessments/${exam.id}/scores`, score, teacher);
+      return {
+        ctx,
+        exam,
+        teacher,
+        act: (what: "void" | "restore" | "publish" | "unpublish", headers = teacher) => post(`/assessments/${exam.id}/${what}`, {}, headers),
+        mark: () => put(`/assessments/${exam.id}/scores`, score, teacher),
+        rename: () => patch(`/assessments/${exam.id}`, { title: "Another name" }, teacher),
+        listed: async (query = "") => (await (await app.request(`/assessments?termId=${ctx.term.id}${query}`, { headers: teacher })).json()).map((one: { id: string }) => one.id),
+      };
+    }
+
+    it("takes it off the lists with its marks, and puts it back with them", async () => {
+      const { ctx, exam, act, mark, rename, listed } = await mistaken();
+
+      const removed = await act("void");
+      expect(removed.status).toBe(200);
+      expect((await removed.json()).voidedAt).toEqual(expect.any(String));
+      expect(await listed()).toEqual([]);
+      expect(await listed("&voided=true")).toEqual([exam.id]);
+
+      // Nothing is done to it while it is away, and nothing is lost.
+      for (const attempt of [mark, rename, () => act("publish")]) {
+        const res = await attempt();
+        expect(res.status).toBe(409);
+        expect((await res.json()).message).toMatch(/was removed. Put it back/);
+      }
+      expect((await act("void")).status).toBe(409);
+      expect(await db.select().from(assessmentScores)).toHaveLength(1);
+
+      const back = await act("restore");
+      expect(back.status).toBe(200);
+      expect((await back.json()).voidedAt).toBeNull();
+      expect((await act("restore")).status).toBe(409);
+      expect(await listed()).toEqual([exam.id]);
+      expect(await listed("&voided=true")).toEqual([]);
+      expect((await mark()).status).toBe(200);
+      expect((await act("publish")).status).toBe(200);
+
+      const { entries } = await (await app.request("/audit-log?entityType=assessment", { headers: jsonHeaders("alpha", ctx.admin) })).json();
+      expect(entries.map((entry: { summary: string }) => entry.summary)).toEqual(expect.arrayContaining([
+        "Removed \"Opener Exam\", Mathematics, with 1 mark on it",
+        "Put back \"Opener Exam\", Mathematics, with 1 mark on it",
+      ]));
+    });
+
+    it("leaves one that counts until it is opened again", async () => {
+      const { exam, act } = await mistaken();
+      await act("publish");
+      const refused = await act("void");
+      expect(refused.status).toBe(409);
+      expect((await refused.json()).message).toMatch(/Open it again before you remove it/);
+      await expect(db.update(assessments).set({ voidedAt: new Date() }).where(eq(assessments.id, exam.id))).rejects.toSatisfy(
+        (error: unknown) => isCheckViolation(error) && pgConstraintName(error) === "assessments_voided_is_unpublished",
+      );
+      await act("unpublish");
+      expect((await act("void")).status).toBe(200);
+    });
+
+    it("is not another school's to remove", async () => {
+      const { exam, act } = await mistaken();
+      const beta = await seed("beta");
+      expect((await act("void", jsonHeaders("beta", beta.teacher))).status).toBe(404);
+      await act("void");
+      expect((await act("restore", jsonHeaders("beta", beta.teacher))).status).toBe(404);
+      const [kept] = await db.select().from(assessments).where(eq(assessments.id, exam.id));
+      expect(kept.voidedAt).not.toBeNull();
+    });
+  });
+
   describe("the marks grid", () => {
     it("reports how many marks it corrected, not how many were sent", async () => {
       const ctx = await seed("alpha");
@@ -997,6 +1074,38 @@ describe("assessment", () => {
       const said = (await history()).length;
       await save(exam.id, [{ enrollmentId: chebet, rawScore: 0 }]);
       expect(await history()).toHaveLength(said);
+    });
+
+    it("does not put one teacher's mark over another's that they have not seen", async () => {
+      const ctx = await seed("alpha");
+      const exam = await makeAssessment(ctx);
+      const [wanjiku, otieno, chebet] = ctx.pupils.map(pupil => pupil.enrolmentId);
+      const save = (scores: object[], as = ctx.teacher) => put(`/assessments/${exam.id}/scores`, { scores }, jsonHeaders("alpha", as));
+      const nothing = { rawScore: null, level: null, isAbsent: false };
+      const saw = (rawScore: number) => ({ ...nothing, rawScore });
+      const marks = async () => Object.fromEntries((await db.select().from(assessmentScores)).map(row => [row.enrollmentId, row.rawScore === null ? null : Number(row.rawScore)]));
+
+      await save([{ enrollmentId: wanjiku, rawScore: 45, was: nothing }, { enrollmentId: otieno, rawScore: 60, was: nothing }]);
+      // The office puts one right while the teacher still has the sheet open.
+      await save([{ enrollmentId: wanjiku, rawScore: 54, was: saw(45) }], ctx.admin);
+
+      const refused = await save([{ enrollmentId: wanjiku.toUpperCase(), rawScore: 48, was: saw(45) }, { enrollmentId: chebet, rawScore: 30, was: nothing }]);
+      expect(refused.status).toBe(409);
+      expect((await refused.json()).message).toMatch(/Somebody else changed one of these marks/);
+      // Not even the mark nobody else touched.
+      expect(await marks()).toEqual({ [wanjiku]: 54, [otieno]: 60 });
+
+      // The same mark as theirs, one they did not touch, and one they were shown.
+      expect((await save([{ enrollmentId: wanjiku, rawScore: 54, was: saw(45) }, { enrollmentId: otieno, rawScore: 61, was: saw(60) }])).status).toBe(200);
+      expect((await save([{ enrollmentId: wanjiku, rawScore: 48, was: saw(54) }])).status).toBe(200);
+      // Their own, from a save whose answer never came.
+      expect((await save([{ enrollmentId: wanjiku, rawScore: 49, was: saw(54) }])).status).toBe(200);
+
+      // A comment is on the same row, and saving a mark would take it away.
+      expect((await save([{ enrollmentId: wanjiku, rawScore: 49, comment: "Try the last one again", was: { ...saw(49), comment: null } }], ctx.admin)).status).toBe(200);
+      expect((await save([{ enrollmentId: wanjiku, rawScore: 50, was: { ...saw(49), comment: null } }])).status).toBe(409);
+      expect((await save([{ enrollmentId: wanjiku, rawScore: 50, comment: "Try the last one again", was: { ...saw(49), comment: "Try the last one again" } }])).status).toBe(200);
+      expect(await marks()).toEqual({ [wanjiku]: 50, [otieno]: 61 });
     });
 
     it("takes the last value when a pupil appears twice in one grid", async () => {
@@ -1284,16 +1393,8 @@ describe("assessment", () => {
         expect(kept.enrollmentId).toBe(ctx.pupils[1].enrolmentId);
       });
 
-      it("waits for a subject that was taken back to be worked out again", async () => {
+      it("waits for a subject that was taken back, or finished late, to be worked out again", async () => {
         const { ctx, admin, teacher, cards: [card, other], exam, act, compute, english } = await made();
-        const { paper } = await english();
-        // It was in nobody's results yet, so nothing is missing from them.
-        await post(`/assessments/${paper.id}/unpublish`, {}, teacher);
-        expect((await act(other.id, "release")).status).toBe(200);
-        await post(`/assessments/${paper.id}/publish`, {}, teacher);
-        await compute();
-        expect((await act(card.id, "remake")).status).toBe(200);
-
         const third = () => post("/report-cards/finalise", { enrollmentId: ctx.pupils[2].enrolmentId, termId: ctx.term.id }, admin);
         const allRefused = async () => {
           for (const res of [await act(card.id, "remake"), await act(card.id, "release"), await third()]) {
@@ -1301,6 +1402,16 @@ describe("assessment", () => {
             expect((await res.json()).error.issues[0].message).toMatch(/Work out the results again first/);
           }
         };
+        const subjects = ({ snapshot }: { snapshot: { learningAreas: { name: string }[] } }) => snapshot.learningAreas.map(area => area.name).toSorted();
+
+        // Finished after the results were worked out: a card would go out without it.
+        await english();
+        await allRefused();
+        await compute();
+        expect(subjects(await (await act(card.id, "remake")).json())).toEqual(["English", "Mathematics"]);
+        // It is not one of this child's subjects, so the card stands as it was made.
+        expect((await act(other.id, "release")).status).toBe(200);
+
         await post(`/assessments/${exam.id}/unpublish`, {}, teacher);
         await allRefused();
         await post(`/assessments/${exam.id}/publish`, {}, teacher);
@@ -1308,8 +1419,15 @@ describe("assessment", () => {
 
         await compute();
         expect((await third()).status).toBe(201);
-        const { snapshot } = await (await act(card.id, "release")).json();
-        expect(snapshot.learningAreas.map((area: { name: string }) => area.name).toSorted()).toEqual(["English", "Mathematics"]);
+        expect(subjects(await (await act(card.id, "release")).json())).toEqual(["English", "Mathematics"]);
+      });
+
+      it("holds nothing up for marks finished before any results, or in another term", async () => {
+        const { ctx, teacher, cards: [card], act } = await made();
+        const later = await makeAssessment(ctx, { title: "Next term", termId: ctx.school.terms[1].id });
+        await post(`/assessments/${later.id}/publish`, {}, teacher);
+        expect((await db.select().from(terms).where(eq(terms.schoolId, ctx.school.id))).map(term => term.resultsDueSince)).toEqual([null, null, null]);
+        expect((await act(card.id, "release")).status).toBe(200);
       });
 
       it("minds the order of the subjects, not their numbers", async () => {
@@ -1383,6 +1501,42 @@ describe("assessment", () => {
       expect(await listed(`&streamId=${green.id}`)).toHaveLength(0);
       const own = await listed(`&enrollmentId=${ctx.pupils[1].enrolmentId}`);
       expect(own.map(card => card.enrollmentId)).toEqual([ctx.pupils[1].enrolmentId]);
+    });
+
+    it("does not put one person's words over another's, and records what was written", async () => {
+      const ctx = await computed("alpha");
+      const admin = jsonHeaders("alpha", ctx.admin);
+      const card = await (await post("/report-cards/finalise", { enrollmentId: ctx.pupils[0].enrolmentId, termId: ctx.term.id }, admin)).json();
+      const write = (body: object) => patch(`/report-cards/${card.id}`, body, admin);
+      const now = async () => (await db.select().from(reportCards).where(eq(reportCards.id, card.id)))[0];
+
+      expect((await write({ classTeacherComment: "A strong term.", was: { classTeacherComment: null } })).status).toBe(200);
+
+      // Typed on a page that was opened before that was saved.
+      const refused = await write({ classTeacherComment: "Could do better.", headComment: "Promoted.", was: { classTeacherComment: null, headComment: null } });
+      expect(refused.status).toBe(409);
+      expect((await refused.json()).message).toMatch(/Somebody else wrote on this report card/);
+      expect(await now()).toMatchObject({ classTeacherComment: "A strong term.", headComment: null });
+
+      // Another box, the same words, or having seen theirs: none of it is in the way.
+      expect((await write({ headComment: "Promoted.", was: { headComment: null } })).status).toBe(200);
+      expect((await write({ classTeacherComment: "A strong term.", was: { classTeacherComment: null } })).status).toBe(200);
+      expect((await write({ classTeacherComment: "Could do better.", attendancePresent: 58, attendanceTotal: 62, was: { classTeacherComment: "A strong term.", attendancePresent: null, attendanceTotal: null } })).status).toBe(200);
+
+      const { entries } = await (await app.request("/audit-log?action=report_card.written", { headers: admin })).json();
+      expect(entries).toMatchObject([
+        {
+          summary: "Wrote the class teacher's comment and the attendance on a report card for term 1, in place of \"A strong term.\"",
+          entityId: card.id,
+          pupil: { admissionNumber: "2026/001" },
+          detail: {
+            from: { classTeacherComment: "A strong term.", attendancePresent: null, attendanceTotal: null },
+            to: { classTeacherComment: "Could do better.", attendancePresent: 58, attendanceTotal: 62 },
+          },
+        },
+        { summary: "Wrote the head's comment on a report card for term 1" },
+        { summary: "Wrote the class teacher's comment on a report card for term 1" },
+      ]);
     });
 
     it("takes the comments of the class teacher and the head, until the parents have it", async () => {
@@ -1723,8 +1877,27 @@ describe("assessment", () => {
       await post(`/assessments/${assessment.id}/publish`, {}, jsonHeaders(subdomain, teacher));
       await post("/term-results/compute", { termId: term.id }, jsonHeaders(subdomain, admin));
 
-      return { school, admin, term, enrolment, subdomain };
+      return { school, admin, term, enrolment, assessment, subdomain };
     }
+
+    it("waits for marks finished after the results were worked out", async () => {
+      const { school, admin, term, enrolment, assessment } = await readyForCertificate("alpha", 9);
+      const headers = jsonHeaders("alpha", admin);
+      const issue = () => post("/transition-certificates", { enrollmentId: enrolment.id, termId: term.id }, headers);
+      const [english] = await db.select().from(learningAreas).where(and(eq(learningAreas.schoolId, school.id), eq(learningAreas.name, "English")));
+      const paper = await (await post("/assessments", { termId: term.id, learningAreaId: english.id, streamId: assessment.streamId, title: "English paper", kind: "exam", maxScore: 100 }, headers)).json();
+      await put(`/assessments/${paper.id}/scores`, { scores: [{ enrollmentId: enrolment.id, rawScore: 60 }] }, headers);
+      await post(`/assessments/${paper.id}/publish`, {}, headers);
+
+      const refused = await issue();
+      expect(refused.status).toBe(422);
+      expect((await refused.json()).error.issues[0].message).toMatch(/Work out the results again first/);
+
+      await post("/term-results/compute", { termId: term.id }, headers);
+      const issued = await issue();
+      expect(issued.status).toBe(201);
+      expect(JSON.stringify((await issued.json()).snapshot)).toContain("English");
+    });
 
     it("issues one at Grade 9, with a QR that verifies publicly", async () => {
       const ctx = await readyForCertificate("alpha", 9);

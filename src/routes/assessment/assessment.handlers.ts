@@ -1,10 +1,12 @@
-import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import type { Context } from "hono";
+
+import { and, asc, count, desc, eq, exists, getTableColumns, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import * as HttpStatusCodes from "stoker/http-status-codes";
 import * as HttpStatusPhrases from "stoker/http-status-phrases";
 
 import type { AppDb } from "@/db";
 import type { CertificateSnapshot } from "@/lib/assessment";
-import type { TenantRouteHandler } from "@/lib/types";
+import type { TenantBindings, TenantRouteHandler } from "@/lib/types";
 
 import {
   assessments,
@@ -49,10 +51,12 @@ import type {
   PublishAssessmentRoute,
   ReleaseReportCardRoute,
   RemakeReportCardRoute,
+  RestoreAssessmentRoute,
   SaveScoresRoute,
   UnpublishAssessmentRoute,
   UpdateAssessmentRoute,
   UpdateReportCardRoute,
+  VoidAssessmentRoute,
 } from "./assessment.routes";
 
 /** Field-level 422, shaped like the one `defaultHook` produces for Zod. */
@@ -71,6 +75,18 @@ function markInWords({ rawScore, level, isAbsent }: Pick<typeof assessmentScores
   if (isAbsent)
     return "absent";
   return [rawScore && String(Number(rawScore)), level && LEVELS[level]].filter(Boolean).join(", ") || "no mark";
+}
+
+interface Result {
+  rawScore?: string | number | null;
+  level?: string | null;
+  isAbsent: boolean;
+}
+
+/** Whether two say the same of a child. No row at all says what an emptied box does. */
+function sameMark(one: Result | undefined, other: Result) {
+  const says = ({ rawScore, level, isAbsent }: Result) => JSON.stringify([rawScore === null || rawScore === undefined ? null : Number(rawScore), level ?? null, isAbsent]);
+  return says(one ?? { isAbsent: false }) === says(other);
 }
 
 async function assessmentDetail(db: AppDb, id: string) {
@@ -106,11 +122,12 @@ export const listAssessments: TenantRouteHandler<ListAssessmentsRoute> = async (
     filters.push(eq(assessments.streamId, query.streamId));
   if (query.publishedOnly)
     filters.push(isNotNull(assessments.publishedAt));
+  filters.push(query.voided ? isNotNull(assessments.voidedAt) : isNull(assessments.voidedAt));
 
   const rows = await c.var.db
     .select()
     .from(assessments)
-    .where(filters.length > 0 ? and(...filters) : undefined)
+    .where(and(...filters))
     .orderBy(asc(assessments.administeredOn), asc(assessments.title));
 
   return c.json(rows, HttpStatusCodes.OK);
@@ -163,6 +180,8 @@ export const getAssessment: TenantRouteHandler<GetAssessmentRoute> = async (c) =
   return c.json(detail, HttpStatusCodes.OK);
 };
 
+const REMOVED = "This assessment was removed. Put it back before changing it.";
+
 export const updateAssessment: TenantRouteHandler<UpdateAssessmentRoute> = async (c) => {
   const { id } = c.req.valid("param");
   const { weight, ...changes } = c.req.valid("json");
@@ -171,7 +190,7 @@ export const updateAssessment: TenantRouteHandler<UpdateAssessmentRoute> = async
   // Locked for the reason `saveScores` locks it: neither a publish nor a mark
   // may land between these checks and the change.
   const [assessment] = await db
-    .select({ maxScore: assessments.maxScore, publishedAt: assessments.publishedAt })
+    .select({ maxScore: assessments.maxScore, publishedAt: assessments.publishedAt, voidedAt: assessments.voidedAt })
     .from(assessments)
     .where(eq(assessments.id, id))
     .for("update");
@@ -189,6 +208,9 @@ export const updateAssessment: TenantRouteHandler<UpdateAssessmentRoute> = async
       HttpStatusCodes.CONFLICT,
     );
   }
+
+  if (assessment.voidedAt)
+    return c.json({ message: REMOVED }, HttpStatusCodes.CONFLICT);
 
   const { maxScore } = changes;
 
@@ -242,6 +264,7 @@ export const saveScores: TenantRouteHandler<SaveScoresRoute> = async (c) => {
   const [assessment] = await db
     .select({
       publishedAt: assessments.publishedAt,
+      voidedAt: assessments.voidedAt,
       maxScore: assessments.maxScore,
       title: assessments.title,
       learningArea: learningAreas.name,
@@ -273,6 +296,9 @@ export const saveScores: TenantRouteHandler<SaveScoresRoute> = async (c) => {
     );
   }
 
+  if (assessment.voidedAt)
+    return c.json({ message: REMOVED }, HttpStatusCodes.CONFLICT);
+
   // A mark above the paper's total is a typo every time — usually a digit
   // doubled. Caught here rather than quietly skewing a mean.
   if (assessment.maxScore !== null) {
@@ -300,7 +326,7 @@ export const saveScores: TenantRouteHandler<SaveScoresRoute> = async (c) => {
    * behaviour (the last value entered is the one saved) and makes the
    * duplicate a non-event rather than a 500.
    */
-  const boxOf = (of: { enrollmentId: string; competencyId?: string | null }) => `${of.enrollmentId}:${of.competencyId ?? ""}`;
+  const boxOf = (of: { enrollmentId: string; competencyId?: string | null }) => `${of.enrollmentId}:${of.competencyId ?? ""}`.toLowerCase();
   const deduped = new Map(scores.map(entry => [boxOf(entry), entry]));
 
   const rows = [...deduped.values()].map(entry => ({
@@ -329,6 +355,7 @@ export const saveScores: TenantRouteHandler<SaveScoresRoute> = async (c) => {
     level: assessmentScores.level,
     isAbsent: assessmentScores.isAbsent,
     comment: assessmentScores.comment,
+    enteredBy: assessmentScores.enteredBy,
   };
   const previous = await db
     .select(mark)
@@ -338,6 +365,29 @@ export const saveScores: TenantRouteHandler<SaveScoresRoute> = async (c) => {
       inArray(assessmentScores.enrollmentId, rows.map(row => row.enrollmentId)),
     ));
   const before = new Map(previous.map(row => [boxOf(row), row]));
+
+  /*
+   * A mark somebody else changed since the sender's sheet was opened is not
+   * quietly replaced by one typed over the old one, and neither is a comment
+   * they wrote on it. Nothing is saved then, so that the sender sees both and
+   * decides.
+   */
+  const crossed = rows.filter((row) => {
+    const { was } = deduped.get(boxOf(row))!;
+    const now = before.get(boxOf(row));
+    if (!was || now?.enteredBy === c.var.user!.id)
+      return false;
+    const comment = now?.comment ?? null;
+    return (!sameMark(now, was) && !sameMark(now, row))
+      || (was.comment !== undefined && comment !== was.comment && comment !== (row.comment ?? null));
+  }).length;
+
+  if (crossed > 0) {
+    return c.json(
+      { message: `Somebody else changed ${crossed === 1 ? "one of these marks" : `${crossed} of these marks`} since you opened the sheet, so nothing was saved. Look at theirs first.` },
+      HttpStatusCodes.CONFLICT,
+    );
+  }
 
   let written: typeof previous;
 
@@ -454,26 +504,60 @@ export const saveScores: TenantRouteHandler<SaveScoresRoute> = async (c) => {
   return c.json({ saved: scores.length, updated: corrected.length }, HttpStatusCodes.OK);
 };
 
+/**
+ * Takes the lock on an assessment's term before anything else, the way
+ * `computeTermResults` does, and in the same order, so the two can never
+ * deadlock. Marks that start or stop counting then do so before it or after
+ * it, and never while it is half way through them.
+ */
+async function lockTermOf(db: AppDb, assessmentId: string) {
+  const [scope] = await db
+    .select({ termId: assessments.termId })
+    .from(assessments)
+    .where(eq(assessments.id, assessmentId));
+
+  if (scope) {
+    await db
+      .select({ id: terms.id })
+      .from(terms)
+      .where(eq(terms.id, scope.termId))
+      .for("update");
+  }
+}
+
 export const publishAssessment: TenantRouteHandler<PublishAssessmentRoute> = async (c) => {
   const { id } = c.req.valid("param");
   const db = c.var.db;
 
+  await lockTermOf(db, id);
+
   const [updated] = await db
     .update(assessments)
     .set({ publishedAt: new Date() })
-    .where(and(eq(assessments.id, id), isNull(assessments.publishedAt)))
-    .returning({ id: assessments.id, title: assessments.title });
+    .where(and(eq(assessments.id, id), isNull(assessments.publishedAt), isNull(assessments.voidedAt)))
+    .returning({ id: assessments.id, title: assessments.title, termId: assessments.termId });
 
   if (!updated) {
-    const exists = await db
-      .select({ id: assessments.id })
+    const [there] = await db
+      .select({ voidedAt: assessments.voidedAt })
       .from(assessments)
       .where(eq(assessments.id, id));
 
-    return exists.length === 0
+    return !there
       ? c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND)
-      : c.json({ message: "Already published" }, HttpStatusCodes.CONFLICT);
+      : c.json({ message: there.voidedAt ? REMOVED : "Already published" }, HttpStatusCodes.CONFLICT);
   }
+
+  // Results that are worked out already do not have these marks in them. Until
+  // somebody works them out again, no report card is made or released.
+  await db
+    .update(terms)
+    .set({ resultsDueSince: new Date() })
+    .where(and(
+      eq(terms.id, updated.termId),
+      isNull(terms.resultsDueSince),
+      exists(db.select({ id: termResults.id }).from(termResults).where(eq(termResults.termId, updated.termId))),
+    ));
 
   await recordAudit(db, {
     schoolId: c.var.school.id,
@@ -492,26 +576,12 @@ export const unpublishAssessment: TenantRouteHandler<UnpublishAssessmentRoute> =
   const db = c.var.db;
 
   /*
-   * Take the term's lock before anything else, the way `computeTermResults`
-   * does — and in the same order, so the two can never deadlock.
-   *
-   * Without it a recompute already in flight rewrites the results this is
+   * Without the lock a recompute already in flight rewrites the results this is
    * about to clear, using marks it read while the assessment was still
    * published. The withdrawal returns 200 and changes nothing a parent can
    * see, which is the only thing withdrawing is for.
    */
-  const [scope] = await db
-    .select({ termId: assessments.termId })
-    .from(assessments)
-    .where(eq(assessments.id, id));
-
-  if (scope) {
-    await db
-      .select({ id: terms.id })
-      .from(terms)
-      .where(eq(terms.id, scope.termId))
-      .for("update");
-  }
+  await lockTermOf(db, id);
 
   const [withdrawn] = await db
     .update(assessments)
@@ -524,12 +594,12 @@ export const unpublishAssessment: TenantRouteHandler<UnpublishAssessmentRoute> =
     });
 
   if (!withdrawn) {
-    const exists = await db
+    const there = await db
       .select({ id: assessments.id })
       .from(assessments)
       .where(eq(assessments.id, id));
 
-    return exists.length === 0
+    return there.length === 0
       ? c.json({ message: HttpStatusPhrases.NOT_FOUND }, HttpStatusCodes.NOT_FOUND)
       : c.json({ message: "Not published" }, HttpStatusCodes.CONFLICT);
   }
@@ -558,7 +628,7 @@ export const unpublishAssessment: TenantRouteHandler<UnpublishAssessmentRoute> =
 
   // Until somebody recomputes, no report card is made or released without them.
   if (cleared)
-    await db.update(terms).set({ resultsClearedAt: new Date() }).where(eq(terms.id, withdrawn.termId));
+    await db.update(terms).set({ resultsDueSince: new Date() }).where(eq(terms.id, withdrawn.termId));
 
   /*
    * Withdrawing is the one worth logging most.
@@ -578,6 +648,69 @@ export const unpublishAssessment: TenantRouteHandler<UnpublishAssessmentRoute> =
   });
 
   return c.json((await assessmentDetail(db, id))!, HttpStatusCodes.OK);
+};
+
+/**
+ * Takes an assessment that was set up by mistake off the lists, or puts it back.
+ *
+ * It is never deleted (rule 5), and neither are the marks on it: whoever
+ * removed the wrong one has lost nothing. One that counts is opened again
+ * first, which takes its results down with it.
+ */
+async function setAside(c: Context<TenantBindings>, id: string, aside: boolean) {
+  const db = c.var.db;
+
+  // Locked, so neither a mark nor a publish lands between the checks and the change.
+  const [assessment] = await db
+    .select({ title: assessments.title, publishedAt: assessments.publishedAt, voidedAt: assessments.voidedAt, learningArea: learningAreas.name })
+    .from(assessments)
+    .innerJoin(learningAreas, eq(assessments.learningAreaId, learningAreas.id))
+    .where(eq(assessments.id, id))
+    .for("update", { of: assessments });
+
+  if (!assessment)
+    return { status: HttpStatusCodes.NOT_FOUND, message: HttpStatusPhrases.NOT_FOUND } as const;
+
+  const refused = assessment.publishedAt
+    ? "Its marks count. Open it again before you remove it."
+    : Boolean(assessment.voidedAt) === aside && (aside ? "Already removed" : "It was not removed");
+  if (refused)
+    return { status: HttpStatusCodes.CONFLICT, message: refused } as const;
+
+  await db.update(assessments).set({ voidedAt: aside ? new Date() : null }).where(eq(assessments.id, id));
+
+  const [{ marks }] = await db
+    .select({ marks: count() })
+    .from(assessmentScores)
+    .where(eq(assessmentScores.assessmentId, id));
+
+  await recordAudit(db, {
+    schoolId: c.var.school.id,
+    actorId: c.var.user!.id,
+    action: aside ? "assessment.voided" : "assessment.restored",
+    entityType: "assessment",
+    entityId: id,
+    summary: `${aside ? "Removed" : "Put back"} "${assessment.title}", ${assessment.learningArea}, with ${marks} ${marks === 1 ? "mark" : "marks"} on it`,
+    detail: { marks },
+  });
+
+  return null;
+}
+
+export const voidAssessment: TenantRouteHandler<VoidAssessmentRoute> = async (c) => {
+  const { id } = c.req.valid("param");
+  const refused = await setAside(c, id, true);
+  return refused
+    ? c.json({ message: refused.message }, refused.status)
+    : c.json((await assessmentDetail(c.var.db, id))!, HttpStatusCodes.OK);
+};
+
+export const restoreAssessment: TenantRouteHandler<RestoreAssessmentRoute> = async (c) => {
+  const { id } = c.req.valid("param");
+  const refused = await setAside(c, id, false);
+  return refused
+    ? c.json({ message: refused.message }, refused.status)
+    : c.json((await assessmentDetail(c.var.db, id))!, HttpStatusCodes.OK);
 };
 
 // ---------------------------------------------------------------------------
@@ -646,7 +779,7 @@ export const listTermResults: TenantRouteHandler<ListTermResultsRoute> = async (
 
 const WITH_THE_PARENTS = "The parents have this report card already, so it cannot be changed";
 const NO_RESULTS = "Nothing has been computed for this child in this term yet";
-const RESULTS_DUE = "Marking was opened again, so some of this term's results are missing. Work out the results again first.";
+const RESULTS_DUE = "Marking was finished or opened again after this term's results were worked out. Work out the results again first.";
 
 export const finaliseReportCard: TenantRouteHandler<FinaliseReportCardRoute> = async (c) => {
   const body = c.req.valid("json");
@@ -769,23 +902,37 @@ export const remakeReportCard: TenantRouteHandler<RemakeReportCardRoute> = async
   return c.json(remade, HttpStatusCodes.OK);
 };
 
+/** What people write on a card, and what the history calls each. */
+const WRITTEN = [
+  { key: "classTeacherComment", name: "the class teacher's comment" },
+  { key: "headComment", name: "the head's comment" },
+  { key: "attendancePresent", name: "the attendance" },
+  { key: "attendanceTotal", name: "the attendance" },
+] as const;
+
 export const updateReportCard: TenantRouteHandler<UpdateReportCardRoute> = async (c) => {
   const { id } = c.req.valid("param");
-  const changes = c.req.valid("json");
+  const { was = {}, ...changes } = c.req.valid("json");
   const db = c.var.db;
 
   // Locked, so a release cannot land between the check and the change: a card
   // the parents have does not change under them.
   const [card] = await db
     .select({
+      classTeacherComment: reportCards.classTeacherComment,
+      headComment: reportCards.headComment,
       attendancePresent: reportCards.attendancePresent,
       attendanceTotal: reportCards.attendanceTotal,
       releasedAt: reportCards.releasedAt,
+      enrollmentId: reportCards.enrollmentId,
+      termId: reportCards.termId,
+      termNumber: terms.number,
       classTeacherId: streams.classTeacherId,
     })
     .from(reportCards)
     .innerJoin(enrollments, eq(reportCards.enrollmentId, enrollments.id))
     .innerJoin(streams, eq(enrollments.streamId, streams.id))
+    .innerJoin(terms, eq(reportCards.termId, terms.id))
     .where(eq(reportCards.id, id))
     .for("update", { of: reportCards });
 
@@ -817,7 +964,33 @@ export const updateReportCard: TenantRouteHandler<UpdateReportCardRoute> = async
     );
   }
 
+  const written = WRITTEN.filter(({ key }) => changes[key] !== undefined && changes[key] !== card[key]);
+
+  // Two people write on a class's cards. What one of them has not seen yet is
+  // not quietly replaced by what they typed over the old words.
+  if (written.some(({ key }) => was[key] !== undefined && was[key] !== card[key])) {
+    return c.json(
+      { message: "Somebody else wrote on this report card since you opened it, so nothing was saved. Look at theirs first." },
+      HttpStatusCodes.CONFLICT,
+    );
+  }
+
   const [updated] = await db.update(reportCards).set(changes).where(eq(reportCards.id, id)).returning();
+
+  if (written.length > 0) {
+    const pick = (from: Partial<Record<(typeof WRITTEN)[number]["key"], unknown>>) => Object.fromEntries(written.map(({ key }) => [key, from[key] ?? null]));
+    const lost = written.flatMap(({ key }) => key.endsWith("Comment") && card[key] ? [`"${card[key]}"`] : []);
+    await recordAudit(db, {
+      schoolId: c.var.school.id,
+      actorId: c.var.user!.id,
+      action: "report_card.written",
+      entityType: "report_card",
+      entityId: id,
+      summary: `Wrote ${[...new Set(written.map(({ name }) => name))].join(" and ")} on a report card for term ${card.termNumber}${lost.length > 0 ? `, in place of ${lost.join(" and ")}` : ""}`,
+      detail: { enrollmentId: card.enrollmentId, termId: card.termId, from: pick(card), to: pick(changes) },
+    });
+  }
+
   return c.json(updated, HttpStatusCodes.OK);
 };
 
@@ -1198,6 +1371,10 @@ export const issueCertificate: TenantRouteHandler<IssueCertificateRoute> = async
       HttpStatusCodes.UNPROCESSABLE_ENTITY,
     );
   }
+
+  // One per child, for good, so it is not made from results with marks missing.
+  if (!await resultsAtRest(db, body.termId))
+    return c.json(fieldError(["termId"], RESULTS_DUE), HttpStatusCodes.UNPROCESSABLE_ENTITY);
 
   const results = await db
     .select({

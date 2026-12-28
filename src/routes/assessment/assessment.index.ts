@@ -17,6 +17,8 @@ router
   .openapi(routes.saveScores, handlers.saveScores)
   .openapi(routes.publishAssessment, handlers.publishAssessment)
   .openapi(routes.unpublishAssessment, handlers.unpublishAssessment)
+  .openapi(routes.voidAssessment, handlers.voidAssessment)
+  .openapi(routes.restoreAssessment, handlers.restoreAssessment)
   .openapi(routes.computeResults, handlers.computeResults)
   .openapi(routes.listTermResults, handlers.listTermResults)
   // Before /report-cards/{id}, so "finalise" and "pdf" are never parsed as ids.

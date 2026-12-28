@@ -170,7 +170,7 @@ export const terms = pgTable('terms', {
   startsOn: date('starts_on').notNull(),
   endsOn: date('ends_on').notNull(),
   isCurrent: boolean('is_current').default(false).notNull(),
-  resultsClearedAt: timestamp('results_cleared_at'),  // a subject was taken back; null once worked out again
+  resultsDueSince: timestamp('results_due_since'),    // the marks that count changed; null once worked out again
 }, (t) => [unique().on(t.academicYearId, t.number)]);
 
 // stable definition: "Grade 4". persists across years.
@@ -346,6 +346,7 @@ export const assessments = pgTable('assessments', {
   administeredOn: date('administered_on'),
   createdBy: text('created_by').references(() => user.id),
   publishedAt: timestamp('published_at'),  // null = teachers still entering
+  voidedAt: timestamp('voided_at'),        // made by mistake; off the lists, marks kept
 });
 
 export const assessmentScores = pgTable('assessment_scores', {
@@ -368,6 +369,10 @@ export const assessmentScores = pgTable('assessment_scores', {
 **`competencyId` nullable is what lets both grading systems coexist in one table.** Null = one overall result for the assessment (the percentage exam path). Populated = one row per sub-strand (the competency path). CBE schools run both: national assessment is competency-based, but internal opener/midterm/end-term exams are still marked out of 100, and parents still expect a mark and a position. A system that refuses to store a percentage gets rejected.
 
 `publishedAt` gates parent visibility. Teachers enter marks over days and correct mistakes; parents must not see a half-entered exam.
+
+**An assessment made by mistake is removed, not deleted** (`POST /assessments/{id}/void`, and `/restore` puts it back). It leaves the lists with its marks on it, `GET /assessments?voided=true` finds it again, and nothing about it changes while it is away. One that counts has to be opened again first, and a CHECK says the same.
+
+**Nobody's typing replaces what they have not seen.** Marks and report card comments are sent with `was`, what the page showed there before. If somebody else has changed it since, the answer is 409 and nothing is saved, so the page can show both. A client that leaves `was` out is not checked. What is written on a card is in the history as `report_card.written`, with the words it replaced.
 
 ```ts
 // CBE assessment is partly observational. teachers keep artefacts.
@@ -441,7 +446,7 @@ export const reportCards = pgTable('report_cards', {
 
 **Position is derived and derived late.** Class rank is the most contested number on a Kenyan report card. Compute before the card is made, store in the snapshot, never recompute once it is released. Gate on `schools.showsPositions` — some schools have moved away from publishing positions under CBE, and where they have, the rank is **absent from the snapshot entirely** rather than hidden one query away from a screen that decides to show it.
 
-**A card freezes when it is released, not when it is made.** Until then it is a draft: it prints with NOT RELEASED across it, its code finds nothing, and `POST /report-cards/{id}/remake` makes it again from the results as they are now, keeping what people wrote on it. The list says which cards would come out different (`isOutdated`), and those cannot be released until they are made again. Taking an assessment back clears its subject from the results, and until they are worked out again (`terms.results_cleared_at`) no card of that term is made or released: it would leave the subject out for good. One corrected mark can move everybody's position, so that is often the whole class. From the release on, a trigger refuses any change to the snapshot, and refuses to take the release back. The comments and the attendance stop then too (`PATCH /report-cards/{id}`), because the parents have it. Reprinting a 2026 report card in 2028 produces the same page.
+**A card freezes when it is released, not when it is made.** Until then it is a draft: it prints with NOT RELEASED across it, its code finds nothing, and `POST /report-cards/{id}/remake` makes it again from the results as they are now, keeping what people wrote on it. The list says which cards would come out different (`isOutdated`), and those cannot be released until they are made again. Taking an assessment back clears its subject from the results, and one that is finished after they were worked out is not in them yet. Either way, until they are worked out again (`terms.results_due_since`) no card of that term is made or released, and no transition certificate is issued: it would leave the subject out for good. One corrected mark can move everybody's position, so that is often the whole class. From the release on, a trigger refuses any change to the snapshot, and refuses to take the release back. The comments and the attendance stop then too (`PATCH /report-cards/{id}`), because the parents have it. Reprinting a 2026 report card in 2028 produces the same page.
 
 Report card layout that works: competency breakdown as the body, exam mean and position in a summary strip. Both audiences get what they came for.
 

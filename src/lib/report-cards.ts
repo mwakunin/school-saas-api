@@ -27,9 +27,9 @@ import { schoolHeading } from "./printed-documents";
 
 /**
  * Holds a term's results still until the request is done, and says whether
- * they are all there. They are not from when an assessment is taken back until
- * they are worked out again: its subject is gone from them, and a card made or
- * released in between would leave it out for good.
+ * they are all there. They are not from when an assessment is finished late or
+ * taken back until they are worked out again, and what is made or released in
+ * between would leave its marks out for good.
  *
  * `computeTermResults` has the term's row while it rewrites them. A card made
  * across the end of that would have the old means over the new levels, and one
@@ -38,12 +38,12 @@ import { schoolHeading } from "./printed-documents";
  */
 export async function resultsAtRest(db: AppDb, termId: string): Promise<boolean> {
   const [term] = await db
-    .select({ clearedAt: terms.resultsClearedAt })
+    .select({ dueSince: terms.resultsDueSince })
     .from(terms)
     .innerJoin(schools, eq(terms.schoolId, schools.id))
     .where(eq(terms.id, termId))
     .for("share");
-  return term.clearedAt === null;
+  return term.dueSince === null;
 }
 
 /**

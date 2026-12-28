@@ -338,13 +338,15 @@ export const terms = pgTable("terms", {
   endsOn: date().notNull(),
   isCurrent: boolean().default(false).notNull(),
   /*
-   * Since when a subject is missing from the results because its marks were
-   * taken back. Null once they are worked out again.
+   * Since when the results are behind the marks: an assessment was finished
+   * after they were worked out, or one that is in them was taken back. Null
+   * once they are worked out again.
    *
-   * Without it a missing subject looks the same as one that was never marked,
-   * and a report card made in between would leave it out for good.
+   * Without it a mark that is missing from the results looks the same as one
+   * that was never given, and a report card made in between would leave it out
+   * for good.
    */
-  resultsClearedAt: timestamp({ withTimezone: true }),
+  resultsDueSince: timestamp({ withTimezone: true }),
 }, t => [
   /*
    * At most one current term per school, enforced here rather than by the
@@ -1107,8 +1109,15 @@ export const assessments = pgTable("assessments", {
    * about to change.
    */
   publishedAt: timestamp({ withTimezone: true }),
+  /**
+   * Set up by mistake, and taken off the lists. Its marks stay with it (rule 5),
+   * so it can be put back.
+   */
+  voidedAt: timestamp({ withTimezone: true }),
 }, t => [
   unique("assessments_school_id_id_key").on(t.schoolId, t.id),
+  // So whatever counts only what is published counts no mistake either.
+  check("assessments_voided_is_unpublished", sql`${t.voidedAt} IS NULL OR ${t.publishedAt} IS NULL`),
   oneOf("assessments_kind_known", t.kind, [
     "exam",
     "cat",
@@ -1570,7 +1579,9 @@ export const auditLog = pgTable("audit_log", {
     | "allocation.recorded"
     | "allocation.reversed"
     | "assessment.published"
+    | "assessment.restored"
     | "assessment.unpublished"
+    | "assessment.voided"
     | "certificate.issued"
     | "fees.changed"
     | "guardian.changed"
@@ -1593,6 +1604,7 @@ export const auditLog = pgTable("audit_log", {
     | "report_card.finalised"
     | "report_card.released"
     | "report_card.remade"
+    | "report_card.written"
     | "sms.queued"
     | "students.imported"
   >().notNull(),
@@ -1614,7 +1626,9 @@ export const auditLog = pgTable("audit_log", {
     "allocation.recorded",
     "allocation.reversed",
     "assessment.published",
+    "assessment.restored",
     "assessment.unpublished",
+    "assessment.voided",
     "certificate.issued",
     "fees.changed",
     "guardian.changed",
@@ -1637,6 +1651,7 @@ export const auditLog = pgTable("audit_log", {
     "report_card.finalised",
     "report_card.released",
     "report_card.remade",
+    "report_card.written",
     "sms.queued",
     "students.imported",
   ]),
