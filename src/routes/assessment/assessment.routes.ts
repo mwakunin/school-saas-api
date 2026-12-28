@@ -136,7 +136,7 @@ export const saveScores = createRoute({
     + "mark is the normal case. An absent pupil carries no mark and no level — "
     + "an absence is not a zero, and storing it as one drags a mean down for a "
     + "paper the child never sat.\n\n"
-    + "With `was` on an entry, a mark that somebody else has changed since "
+    + "With `was` on an entry, a mark or comment that somebody else has changed since "
     + "refuses the whole grid, so that no one's work is replaced unseen.",
   middleware: [teaching],
   request: {

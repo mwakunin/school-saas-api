@@ -83,6 +83,8 @@ export const scoreEntrySchema = z.object({
     rawScore: z.number().nullable(),
     level: performanceLevel.nullable(),
     isAbsent: z.boolean(),
+    /** The comment goes with the row, so saving a mark can replace one of those as well. */
+    comment: z.string().nullable().optional(),
   }).optional(),
 }).refine(
   v => !v.isAbsent || (v.rawScore === undefined && v.level === undefined),
