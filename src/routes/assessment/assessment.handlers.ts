@@ -368,13 +368,18 @@ export const saveScores: TenantRouteHandler<SaveScoresRoute> = async (c) => {
 
   /*
    * A mark somebody else changed since the sender's sheet was opened is not
-   * quietly replaced by one typed over the old one. Nothing is saved then, so
-   * that the sender sees both and decides.
+   * quietly replaced by one typed over the old one, and neither is a comment
+   * they wrote on it. Nothing is saved then, so that the sender sees both and
+   * decides.
    */
   const crossed = rows.filter((row) => {
     const { was } = deduped.get(boxOf(row))!;
     const now = before.get(boxOf(row));
-    return was && now?.enteredBy !== c.var.user!.id && !sameMark(now, was) && !sameMark(now, row);
+    if (!was || now?.enteredBy === c.var.user!.id)
+      return false;
+    const comment = now?.comment ?? null;
+    return (!sameMark(now, was) && !sameMark(now, row))
+      || (was.comment !== undefined && comment !== was.comment && comment !== (row.comment ?? null));
   }).length;
 
   if (crossed > 0) {

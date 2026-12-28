@@ -1100,7 +1100,12 @@ describe("assessment", () => {
       expect((await save([{ enrollmentId: wanjiku, rawScore: 48, was: saw(54) }])).status).toBe(200);
       // Their own, from a save whose answer never came.
       expect((await save([{ enrollmentId: wanjiku, rawScore: 49, was: saw(54) }])).status).toBe(200);
-      expect(await marks()).toEqual({ [wanjiku]: 49, [otieno]: 61 });
+
+      // A comment is on the same row, and saving a mark would take it away.
+      expect((await save([{ enrollmentId: wanjiku, rawScore: 49, comment: "Try the last one again", was: { ...saw(49), comment: null } }], ctx.admin)).status).toBe(200);
+      expect((await save([{ enrollmentId: wanjiku, rawScore: 50, was: { ...saw(49), comment: null } }])).status).toBe(409);
+      expect((await save([{ enrollmentId: wanjiku, rawScore: 50, comment: "Try the last one again", was: { ...saw(49), comment: "Try the last one again" } }])).status).toBe(200);
+      expect(await marks()).toEqual({ [wanjiku]: 50, [otieno]: 61 });
     });
 
     it("takes the last value when a pupil appears twice in one grid", async () => {
